@@ -3,7 +3,7 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [1.1.6] - 2026-11-20
+## [1.1.6] - 2026-12-01
 ### 安全加固
 - IPC 端点校验：调用方包名集合懒解析；已登记包名与 uid 实际包名交叉核验（不一致仅记告警不阻断，避免误杀已授权应用）；可授权应用列表读取、Shizuku 内联写 flag 分支补管理器身份校验
 
@@ -241,4 +241,4 @@
 所有历史版本都可以在 [Release 页面](https://github.com/Linwan-yn/Lin-Shizuku/releases) 找到。
 
 ---
-**最后更新：2026-11-20**
+**最后更新：2026-12-01**

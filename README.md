@@ -19,7 +19,7 @@
 
 | 版本 | 发布日期 | 更新说明 | 下载 |
 | :--- | :---: | :--- | :---: |
-| v1.1.6 | 2026-11-20 | 配对链路重构收口（结果分类、共享 mDNS 发现、阶段状态同步）；保活自愈与 `:guard` 跨进程 Binder 同步；双开/分身按 uid 独立授权与残留清扫；终端快捷命令收藏、搜索与独立日志面板；电池双子 Tab 与电量曲线持久化；启动链路内嵌 native 优先并补诊断留痕；裁剪冗余 ABI。完整明细见 [CHANGELOG.md](CHANGELOG.md) | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.6) |
+| v1.1.6 | 2026-12-01 | 配对链路重构收口（结果分类、共享 mDNS 发现、阶段状态同步）；保活自愈与 `:guard` 跨进程 Binder 同步；双开/分身按 uid 独立授权与残留清扫；终端快捷命令收藏、搜索与独立日志面板；电池双子 Tab 与电量曲线持久化；启动链路内嵌 native 优先并补诊断留痕；裁剪冗余 ABI。完整明细见 [CHANGELOG.md](CHANGELOG.md) | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.6) |
 | v1.1.5 | 2026-11-19 | 命令执行支持后台运行/停止运行；模块页新增后台任务管理区，可查看并停止运行中的指令 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.5) |
 | v1.1.4 | 2026-11-14 | 修复 Android 17 本地网络设备选择重复弹窗；修复已知问题、优化实现逻辑 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.4) |
 | v1.1.3 | 2026-11-09 | 进一步完善功能与稳定性 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.3) |
