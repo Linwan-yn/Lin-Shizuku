@@ -45,11 +45,12 @@ assignees: ''
 
 ### 获取日志方法
 
-```bash
-# 使用 ADB 获取日志
-adb logcat moe.shizuku.privileged.api > logcat.txt
+优先在应用内导出：进入「模块 → 日志」查看诊断日志（`日志.log`）、模块/执行日志，附在 Issue 中。服务端启动日志位于 `/data/local/tmp/Lin-Shizuku/`，需 Root 才能读取。
 
-# 或在应用中导出日志（如果支持）
+如无 Root，再用 ADB 补充抓取 logcat：
+
+```bash
+adb logcat moe.shizuku.privileged.api > logcat.txt
 ```
 
 ## 其他信息

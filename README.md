@@ -4,9 +4,9 @@
 
 ## 核心功能
 - **三种启动方式**：无线调试（无需电脑）、连接电脑 ADB、Root 直启
-- **开机自启**：支持开机广播、预热、Root 脚本三种模式，重启后自动恢复授权
+- **开机自启**：开机广播后按 Root → 本地 TCP 回环 → 无线调试 mDNS 三通道恢复，重启后自动拉起服务
 - **无线调试断 WiFi 不断服务**：切换 TCP 模式后，断开 WiFi 服务依然运行
-- **高刷新率**：自动识别设备最高刷新率并锁定
+- **刷新率锁定**：支持锁定设备刷新率（部分设备受驱动限制可能不生效）
 - **应用授权管理**：一键管理应用的使用情况访问、悬浮窗等权限
 - **电池优化白名单**：防止后台被系统杀死
 - **进程守护**：双进程互守，崩溃自动恢复
@@ -20,14 +20,14 @@
 | 版本 | 发布日期 | 更新说明 | 下载 |
 | :--- | :---: | :--- | :---: |
 | v1.1.6 | 2026-12-01 | 配对链路重构收口（结果分类、共享 mDNS 发现、阶段状态同步）；保活自愈与 `:guard` 跨进程 Binder 同步；双开/分身按 uid 独立授权与残留清扫；终端快捷命令收藏、搜索与独立日志面板；电池双子 Tab 与电量曲线持久化；启动链路内嵌 native 优先并补诊断留痕；裁剪冗余 ABI。完整明细见 [CHANGELOG.md](CHANGELOG.md) | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.6) |
-| v1.1.5 | 2026-11-19 | 命令执行支持后台运行/停止运行；模块页新增后台任务管理区，可查看并停止运行中的指令 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.5) |
-| v1.1.4 | 2026-11-14 | 修复 Android 17 本地网络设备选择重复弹窗；修复已知问题、优化实现逻辑 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.4) |
+| v1.1.5 | 2026-11-19 | 命令支持后台运行/停止；新增后台任务管理区 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.5) |
+| v1.1.4 | 2026-11-14 | 修复 Android 17 本地网络设备选择重复弹窗 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.4) |
 | v1.1.3 | 2026-11-09 | 进一步完善功能与稳定性 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.3) |
 | v1.1.2 | 2026-11-05 | 新增一个功能卡片 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.2) |
 | v1.1.1 | 2026-10-21 | 模块推荐页新增功能；优化服务端 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.1) |
 | v1.1.0 | 2026-10-16 | 修复 MT 管理器授权超时问题 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.0) |
-| v1.0.9 | 2026-10-13 | 日志路径统一；无线调试流程重构；悬浮底栏拖拽与卡片布局优化；补充多 ROM 解决方案；修复配对误报、端口超时、通知循环、弹窗冲突 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.9) |
-| v1.0.8 | 2026-10-08 | 服务端深度优化、服务 API 升级至 1.0.2、开机启动改进、无线调试配对优化 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.8) |
+| v1.0.9 | 2026-10-13 | 日志路径统一；无线调试流程重构；底栏与卡片布局优化；补充多 ROM 方案；修复配对/端口/通知/弹窗问题 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.9) |
+| v1.0.8 | 2026-10-08 | 服务端优化，API 升级 1.0.2，自启与无线配对改进 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.8) |
 | v1.0.7 | 2026-10-05 | 终端页长输出遮挡修复 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.7) |
 | v1.0.6 | 2026-10-03 | WebUI 兼容性热修复 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.6) |
 | v1.0.5 | 2026-10-01 | 完善模块体系、优化功能逻辑 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.0.5) |
