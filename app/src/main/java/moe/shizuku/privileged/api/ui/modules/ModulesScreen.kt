@@ -115,6 +115,27 @@ import moe.shizuku.privileged.api.util.ActivityTransitions
 private val PlayButtonColor = Color(0xFF006064)
 
 /**
+ * 久用保养入口执行身份：
+ *  - [NORMAL] 未通过任何方式启动服务（应用自身普通身份）；
+ *  - [SHELL]  通过无线调试 / adb 有线调试启动服务（uid 2000）；
+ *  - [ROOT]   通过 root 启动服务（uid 0）。
+ */
+private enum class MaintainerMode(val label: String) {
+    NORMAL("普通打开"),
+    SHELL("Shell 打开"),
+    ROOT("Root 打开");
+
+    companion object {
+        fun detect(): MaintainerMode = when {
+            !ShizukuManager.isRunningCompat() -> NORMAL
+            ShizukuManager.serverIdentity() == ShizukuManager.ExecIdentity.SHELL -> SHELL
+            ShizukuManager.serverIdentity() == ShizukuManager.ExecIdentity.ROOT -> ROOT
+            else -> NORMAL
+        }
+    }
+}
+
+/**
  * 模块页：Shell 脚本 + Lin 模块，真实数据（filesDir/modules/）与真实执行（Shizuku shell）。
  */
 @Composable
@@ -205,7 +226,6 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
         val task = CommandTaskRegistry.start(title, cmd, source, identity)
         task.detached = true
         android.widget.Toast.makeText(ctx, "已转入后台运行，可到终端页查看", android.widget.Toast.LENGTH_SHORT).show()
-        val start = System.currentTimeMillis()
         CommandTaskRegistry.execute(
             task = task,
             cmd = cmd,
@@ -213,7 +233,6 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
             onComplete = { t ->
                 val state = t.state
                 val code = t.exitCode
-                val elapsedMs = System.currentTimeMillis() - start
                 val outText = t.output.joinToString("\n") {
                     if (it.isError) "[错误] ${it.text}" else it.text
                 }.trimEnd('\n')
@@ -481,7 +500,15 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
                 onClose = { installVisible = false; showInstallFailDialog = false },
                 onSave = { saveLastInstallLog() },
                 onCopy = { copyText(ctx, "安装日志", installLog) },
-                onSaveAsScript = {}
+                onSaveAsScript = {
+                    // A5：原空 lambda 占位导致「存为脚本」点击无反应；补实为跳脚本编辑页，
+                    // 预填当前输出，用户可改名/改内容后再保存（与终端存命令同一路径）。
+                    val activity = ctx as? android.app.Activity
+                    val intent = Intent(ctx, ScriptEditActivity::class.java)
+                    intent.putExtra("prefill_content", installLog)
+                    ctx.startActivity(intent)
+                    activity?.let { ActivityTransitions.overrideForward(it) }
+                }
             )
         }
 
@@ -574,6 +601,8 @@ private fun ExecutionOverlay(
     val scrollState = rememberScrollState()
     // 输出 TextView 引用：点击弹窗任意位置时折叠文本选中，关闭系统选择工具条
     val outputTextRef = remember { mutableStateOf<TextView?>(null) }
+    // 大文本减负：着色结果按文本缓存，未变不重算；超长日志仅尾部 N 行上屏，完整内容仍走保存/复制
+    val renderedOutput = remember(output) { coloredOutput(displayTail(output)) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -760,7 +789,7 @@ private fun ExecutionOverlay(
                             },
                             update = { hsv ->
                                 val tv = hsv.getChildAt(0) as TextView
-                                tv.text = coloredOutput(output)
+                                tv.text = renderedOutput
                             }
                         )
                     }
@@ -866,6 +895,21 @@ private fun copyText(ctx: android.content.Context, label: String, text: String) 
 /** 输出逐行着色：含 [错误] 或 ! 开头=红（失败/报错），✓ 开头=绿（成功），── 开头=暗淡（分隔），其余默认。
  *  91 轮：行内 http(s) 链接识别为 URLSpan（链接色+下划线，一眼可辨；TextView 可选模式下不拦截点击）。 */
 private val MODULE_OUTPUT_URL_REGEX = Regex("""https?://[\w\-._~:/?#\[\]@!$&'()*+,;=%]+""")
+
+/** 浮层上屏最大行数：超长日志只渲染尾部，避免全量着色 + TextView 反复重排卡死/闪退；完整日志仍可保存/复制。 */
+private const val MAX_OVERLAY_DISPLAY_LINES = 1500
+
+/** 本地同步判断包名是否已安装：走 PackageManager 缓存索引，毫秒级，供进入页面首帧直接渲染，避免先空后冒的闪烁。 */
+private fun packageInstalled(ctx: android.content.Context, pkg: String): Boolean =
+    runCatching { ctx.packageManager.getPackageInfo(pkg, 0) != null }.getOrDefault(false)
+
+private fun displayTail(text: String, maxLines: Int = MAX_OVERLAY_DISPLAY_LINES): String {
+    if (text.isEmpty()) return text
+    val lines = text.lines()
+    if (lines.size <= maxLines) return text
+    return "(仅显示最近 $maxLines 行，完整日志可保存或复制)\n" +
+        lines.drop(lines.size - maxLines).joinToString("\n")
+}
 
 private fun coloredOutput(text: String): CharSequence {
     if (text.isBlank()) return text
@@ -1189,12 +1233,16 @@ private fun RecommendedTab(
     // ColorOS 专区：AI电池助手（settings put global oplus_battery_agent_debug_force_entry 1=强开 0=关）
     var aiBattery by remember { mutableStateOf(Prefs.aiBatteryAgent) }
     var aiBatteryBusy by remember { mutableStateOf(false) }
+    // ColorOS 专区：久用保养入口身份（普通 / Shell / Root），随服务启动方式刷新
+    var maintainerMode by remember { mutableStateOf(MaintainerMode.NORMAL) }
     val recentsOptions = remember { listOf("纵向排布" to 0, "横向排布" to 1, "堆叠后台" to 2, "堆叠后台" to 3) }
     val scope = rememberCoroutineScope()
 
     // 应用激活专区：黑阈 / Scene / BatteryRecorder 一键激活命令（原样执行，输出 Toast 展示）
     val CMD_BREVENT = """output=$(pm path me.piebridge.brevent); export CLASSPATH=${'$'}{output#*:}; app_process /system/bin me.piebridge.brevent.server.BreventServer bootstrap; /system/bin/sh /data/local/tmp/brevent.sh"""
     val CMD_BATTERY = """/data/app/~~-_UtXwjnndQIEYXV2DV6Sw==/yangfentuozi.batteryrecorder-V_8WdXAud1lIbmIjeXu2Gw==/lib/arm64/libstarter.so"""
+    // ColorOS 久用保养：拉起手机管家深度保养活动（NEW_TASK 0x10000000）
+    val CMD_MAINTAINER = "am start -n com.coloros.phonemanager/com.oplus.phonemanager.sysmaint.SysMaintActivity -f 0x10000000"
     // 对应应用包名（用于安装检测：pm path 有返回值=已安装）
     val PKG_BREVENT = "me.piebridge.brevent"
     // Scene6（现行）/ Scene5（旧版 com.lsdroid.ceres）：up.sh 位于各自外部数据目录
@@ -1219,11 +1267,12 @@ private fun RecommendedTab(
         }
     }
 
-    // 应用激活专区安装检测状态（null=检测中，true=已安装，false=未安装）
-    var breventInstalled by remember { mutableStateOf<Boolean?>(null) }
-    var sceneInstalled by remember { mutableStateOf<Boolean?>(null) }
-    var scene5Installed by remember { mutableStateOf<Boolean?>(null) }
-    var batteryInstalled by remember { mutableStateOf<Boolean?>(null) }
+    // 应用激活专区安装检测状态：首帧先用本地 PackageManager 同步查询出真实结果直接渲染，
+    // 后台再经 Shizuku pm path 校正；不再保留 null「检测中」中间态，避免进入页面先空后冒的闪烁。
+    var breventInstalled by remember { mutableStateOf(packageInstalled(ctx, PKG_BREVENT)) }
+    var sceneInstalled by remember { mutableStateOf(packageInstalled(ctx, PKG_SCENE6)) }
+    var scene5Installed by remember { mutableStateOf(packageInstalled(ctx, PKG_SCENE5)) }
+    var batteryInstalled by remember { mutableStateOf(packageInstalled(ctx, PKG_BATTERY)) }
 
     // 并行检测四个应用是否安装；全部未安装则隐藏整个专区。
     // 用 Shizuku 执行 pm path（有返回值=已安装），失败按未安装处理。
@@ -1249,6 +1298,10 @@ private fun RecommendedTab(
                     batteryInstalled = runCatching {
                         ShizukuManager.runCommand("pm path $PKG_BATTERY", Prefs.execIdentity).isNotBlank()
                     }.getOrDefault(false)
+                }
+                launch(Dispatchers.IO) {
+                    val mode = MaintainerMode.detect()
+                    withContext(Dispatchers.Main) { maintainerMode = mode }
                 }
             }
         }
@@ -1278,11 +1331,72 @@ private fun RecommendedTab(
     // 进入页面时检测一次 + 从后台恢复时兜底刷新（双保险，覆盖非广播触达的安装路径）
     LaunchedEffect(Unit) { refreshActivationStates() }
 
+    // 模块入口动作失败标志（与久用保养口径对齐，补 Activity 不存在、fatal、启动失败与回读缺失）。
+    // 判定时失败正则优先于成功正则，避免「回显里既带 pid 又带拒绝/未检测到」被误判成功。
+    val ACTION_DENIED_REGEX = Regex(
+        "Permission Denial|SecurityException|not exported|Permission denied|Error:|does not exist|" +
+            "fatal:|START-FAILED|can't kill|EPERM|未检测到|未找到",
+        RegexOption.IGNORE_CASE
+    )
+
+    // 成功标志：既有 Intent/RUNNING-OK，补脚本启动类回显——
+    // 黑阈 `started, pid: 6184`、Scene `Scene-Daemon OK!` 与 `daemon: 6387 2000 scene-daemon`。
+    // 仅在「无失败标志」前提下命中；回读类 pid/daemon 视为进程在线，不等于新拉起。
+    val ACTION_OK_REGEX = Regex(
+        "Starting: Intent|RUNNING-OK|started, pid:\\s*\\d+|Scene-Daemon OK|daemon:\\s*\\d+",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** 执行类命令结果判定：返回 (结果短语, 说明)。 */
+    fun judgeCommandOut(out: String): Pair<String, String> {
+        val o = out.trim()
+        return when {
+            ACTION_DENIED_REGEX.containsMatchIn(o) -> "失败" to "被系统拒绝"
+            ACTION_OK_REGEX.containsMatchIn(o) -> {
+                val readBack = Regex(
+                    "started, pid:\\s*\\d+|Scene-Daemon OK|daemon:\\s*\\d+",
+                    RegexOption.IGNORE_CASE
+                ).containsMatchIn(o)
+                if (readBack) "成功" to "进程已在线（见动作日志输出）" else "成功" to "命令已下发"
+            }
+            o.isBlank() -> "成功" to "无回显"
+            else -> "完成" to "见动作日志输出"
+        }
+    }
+
+    /**
+     * 记录一次模块入口动作：滚动 `actions.log` 记全量过程（入口/身份/命令/输出/结果），
+     * DiagnosticLog 记一行概要。日志写入异常静默降级，不影响 Toast 与主流程。
+     */
+    fun logAction(
+        entry: String,
+        identityLabel: String,
+        command: String,
+        output: String,
+        result: String,
+        detail: String? = null
+    ) {
+        val brief = output.trim().take(300)
+        val mark = if (result.startsWith("成功")) "✓" else "!"
+        val block = buildString {
+            append(ModuleLogs.line("▶", "入口: $entry（身份: $identityLabel）"))
+            append("\n").append(ModuleLogs.line("•", "命令: $command"))
+            if (brief.isNotBlank()) append("\n").append(ModuleLogs.line("•", "输出: $brief"))
+            val tail = detail?.let { "（$it）" } ?: ""
+            append("\n").append(ModuleLogs.line(mark, "结果: $result$tail"))
+        }
+        runCatching { ModuleLogs.appendAction(ctx, block) }
+        val summary = detail?.let { "$result：$it" } ?: result
+        DiagnosticLog.append("[模块入口] $entry（$identityLabel）→ $summary")
+    }
+
     fun runActivation(label: String, cmd: String) {
         scope.launch(Dispatchers.IO) {
             val out = runCatching {
                 ShizukuManager.runCommand(cmd, Prefs.execIdentity)
             }.getOrElse { it.message ?: "执行失败" }
+            val (result, detail) = judgeCommandOut(out)
+            logAction(label, Prefs.execIdentity.label, cmd, out, result, detail)
             withContext(Dispatchers.Main) {
                 val brief = out.trim().take(180)
                 android.widget.Toast.makeText(
@@ -1298,12 +1412,15 @@ private fun RecommendedTab(
     // 命令内含脚本存在性、身份回显与 daemon 状态回读；结果仍走 Toast 短回显。
     fun runSceneActivation(label: String, pkg: String) {
         scope.launch(Dispatchers.IO) {
+            val cmd = sceneActivateCommand(pkg)
             val out = runCatching {
                 ShizukuManager.runCommand(
-                    sceneActivateCommand(pkg),
+                    cmd,
                     ShizukuManager.ExecIdentity.SHELL
                 )
             }.getOrElse { it.message ?: "执行失败" }
+            val (result, detail) = judgeCommandOut(out)
+            logAction(label, "Shell", cmd, out, result, detail)
             withContext(Dispatchers.Main) {
                 val brief = out.trim().take(220)
                 android.widget.Toast.makeText(
@@ -1311,6 +1428,75 @@ private fun RecommendedTab(
                     "「$label」" + if (brief.isBlank()) "执行完成" else "\n" + brief,
                     android.widget.Toast.LENGTH_LONG
                 ).show()
+            }
+        }
+    }
+
+    // ColorOS 久用保养：按当前服务启动方式选择执行身份。
+    //  - 普通（服务未启动）：本地 sh 以应用自身普通身份执行，不提权；
+    //  - Shell（adb/无线调试，uid 2000）：走服务端 Shell 身份；
+    //  - Root（uid 0）：走服务端 Root 身份，被拒绝且设备已 root 再本地 su -c 兜底。
+    fun runOpenMaintainer() {
+        scope.launch(Dispatchers.IO) {
+            val mode = maintainerMode
+            val denied = Regex("Permission Denial|SecurityException|not exported|Permission denied", RegexOption.IGNORE_CASE)
+            var out: String
+            var usedSu = false
+
+            when (mode) {
+                MaintainerMode.SHELL -> {
+                    out = runCatching {
+                        ShizukuManager.runCommand(CMD_MAINTAINER, ShizukuManager.ExecIdentity.SHELL)
+                    }.getOrElse { it.message ?: "执行失败" }
+                }
+                MaintainerMode.ROOT -> {
+                    out = runCatching {
+                        ShizukuManager.runCommand(CMD_MAINTAINER, ShizukuManager.ExecIdentity.ROOT)
+                    }.getOrElse { it.message ?: "执行失败" }
+                    if (denied.containsMatchIn(out) && ShizukuManager.isRooted()) {
+                        try {
+                            val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", CMD_MAINTAINER))
+                            val suOut = proc.inputStream.bufferedReader().readText() +
+                                proc.errorStream.bufferedReader().readText()
+                            proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+                            if (suOut.isNotBlank()) out = suOut
+                            usedSu = true
+                        } catch (_: Throwable) {}
+                    }
+                }
+                else -> {
+                    out = runCatching {
+                        val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", CMD_MAINTAINER))
+                        val o = proc.inputStream.bufferedReader().readText()
+                        val e = proc.errorStream.bufferedReader().readText()
+                        proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+                        o + e
+                    }.getOrElse { it.message ?: "执行失败" }
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                val brief = out.trim().take(180)
+                val identityTag = when (mode) {
+                    MaintainerMode.SHELL -> "Shell"
+                    MaintainerMode.ROOT -> if (usedSu) "root" else "Root"
+                    MaintainerMode.NORMAL -> "普通"
+                }
+                val msg = when {
+                    brief.isBlank() -> "久用保养已启动（$identityTag）"
+                    denied.containsMatchIn(brief) && mode == MaintainerMode.NORMAL ->
+                        "普通身份被系统拒绝：请先通过无线调试/ADB 或 Root 启动服务后再打开"
+                    denied.containsMatchIn(brief) -> "启动被系统拒绝：$brief"
+                    else -> "「久用保养」\n$brief"
+                }
+                val (logResult, logDetail) = when {
+                    brief.isBlank() -> "成功" to "页面启动指令已发出"
+                    denied.containsMatchIn(brief) -> "失败" to
+                        if (mode == MaintainerMode.NORMAL) "普通身份被系统拒绝" else "启动被系统拒绝"
+                    else -> "完成" to "命令已执行，见动作日志输出"
+                }
+                logAction("久用保养", identityTag, CMD_MAINTAINER, out, logResult, logDetail)
+                android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -1364,6 +1550,9 @@ private fun RecommendedTab(
             val nowList = if (m == null || m.groupValues[1].isBlank()) emptyList()
             else m.groupValues[1].split(",").map { it.trim().trim('"') }.filter { it.isNotBlank() }
             val ok = nowOn == on && nowList.toSet() == list.toSet()
+            val touchDetail = if (ok) "已生效（预加载:$nowOn，黑名单 ${nowList.size} 项）"
+            else "未生效（当前预加载:$nowOn，黑名单 ${nowList.size} 项）"
+            logAction(label, Prefs.execIdentity.label, cmd, cfg, if (ok) "成功" else "失败", touchDetail)
             withContext(Dispatchers.Main) {
                 if (ok) {
                     Prefs.touchPreload = on
@@ -1400,6 +1589,9 @@ private fun RecommendedTab(
             }.getOrDefault("")
             val target = if (on) "1" else "0"
             val ok = now == target
+            val gestureEntry = if (on) "隐藏手势提示线" else "显示手势提示线"
+            val gestureDetail = if (ok) "已生效（值 $now）" else "未生效（目标 $target，当前 $now）"
+            logAction(gestureEntry, Prefs.execIdentity.label, cmd, "回读=$now", if (ok) "成功" else "失败", gestureDetail)
             withContext(Dispatchers.Main) {
                 if (ok) {
                     Prefs.hideGestureLine = on
@@ -1435,6 +1627,8 @@ private fun RecommendedTab(
             }.getOrDefault("")
             val ok = now == v.toString()
             val label = recentsOptions.firstOrNull { it.second == v }?.first ?: "样式$v"
+            val recentsDetail = if (ok) "已生效（$label）" else "未生效（目标 $v，当前 $now）"
+            logAction("最近任务样式·$label", Prefs.execIdentity.label, cmd, "回读=$now", if (ok) "成功" else "失败", recentsDetail)
             withContext(Dispatchers.Main) {
                 if (ok) {
                     Prefs.recentsStyle = v
@@ -1468,6 +1662,9 @@ private fun RecommendedTab(
             }.getOrDefault("")
             val target = if (on) "1" else "0"
             val ok = now == target
+            val aiEntry = if (on) "强开 AI电池助手" else "关闭 AI电池助手"
+            val aiDetail = if (ok) "已生效（值 $now）" else "未生效（目标 $target，当前 $now）"
+            logAction(aiEntry, Prefs.execIdentity.label, cmd, "回读=$now", if (ok) "成功" else "失败", aiDetail)
             withContext(Dispatchers.Main) {
                 if (ok) {
                     Prefs.aiBatteryAgent = on
@@ -1507,6 +1704,9 @@ private fun RecommendedTab(
             }.getOrDefault("")
             val target = if (on) "true" else "false"
             val ok = now == target || (target == "true" && now == "1")
+            val boostEntry = if (on) "开启游戏启动动画加速" else "关闭游戏启动动画加速"
+            val boostDetail = if (ok) "已生效（值 $now）" else "未生效（目标 $target，当前 $now）"
+            logAction(boostEntry, Prefs.execIdentity.label, cmd, "回读=$now", if (ok) "成功" else "失败", boostDetail)
             withContext(Dispatchers.Main) {
                 if (ok) {
                     Prefs.gameBoostAccel = on
@@ -1642,7 +1842,7 @@ private fun RecommendedTab(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // 应用激活专区：检测到对应应用安装才显示按钮；全部未安装则整块隐藏
-        if (breventInstalled == true || sceneInstalled == true || scene5Installed == true || batteryInstalled == true) {
+        if (breventInstalled || sceneInstalled || scene5Installed || batteryInstalled) {
             item {
                 Text(
                     "应用激活专区",
@@ -1659,7 +1859,7 @@ private fun RecommendedTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (breventInstalled == true) {
+                        if (breventInstalled) {
                             OutlinedButton(
                                 onClick = { runActivation("激活黑阈", CMD_BREVENT) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
@@ -1667,7 +1867,7 @@ private fun RecommendedTab(
                                 Text("黑阈", fontSize = 13.sp, maxLines = 1)
                             }
                         }
-                        if (sceneInstalled == true) {
+                        if (sceneInstalled) {
                             OutlinedButton(
                                 onClick = { runSceneActivation("激活Scene", PKG_SCENE6) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
@@ -1675,7 +1875,7 @@ private fun RecommendedTab(
                                 Text("Scene", fontSize = 13.sp, maxLines = 1)
                             }
                         }
-                        if (scene5Installed == true) {
+                        if (scene5Installed) {
                             OutlinedButton(
                                 onClick = { runSceneActivation("激活Scene(旧版)", PKG_SCENE5) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
@@ -1683,7 +1883,7 @@ private fun RecommendedTab(
                                 Text("Scene(旧版)", fontSize = 13.sp, maxLines = 1)
                             }
                         }
-                        if (batteryInstalled == true) {
+                        if (batteryInstalled) {
                             OutlinedButton(
                                 onClick = { runActivation("激活BatteryRecorder", CMD_BATTERY) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
@@ -1739,17 +1939,14 @@ private fun RecommendedTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("久用保养", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                         Text(
-                            "OPPO 手机管家久用保养入口",
+                            "OPPO 手机管家久用保养入口（${maintainerMode.label}）",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 2.dp)
                         )
                     }
-                    TextButton(onClick = {
-                        runActivation("久用保养",
-                            "am start -n com.coloros.phonemanager/com.oplus.phonemanager.sysmaint.SysMaintActivity -f 0x10000000")
-                    }) {
-                        Text("打开")
+                    TextButton(onClick = { runOpenMaintainer() }) {
+                        Text(maintainerMode.label)
                     }
                 }
             }
@@ -1910,7 +2107,7 @@ private fun RecommendedTab(
                 modifier = Modifier.padding(bottom = 4.dp)
             )
         }
-        items(recommendations) { rec ->
+        items(recommendations, key = { it.title }) { rec ->
             GlassCard {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(rec.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
@@ -2516,11 +2713,18 @@ private data class LogEntry(
     val deleteAction: (() -> Unit)? = null
 )
 
+/** 服务端日志条目进程级缓存：再次进入日志总览时首帧直接复用上轮结果渲染，后台再异步扫描校正，避免先空后补的闪烁。 */
+private object ServerLogCache {
+    var lastEntries: List<LogEntry> = emptyList()
+}
+
 /** 扫描一个本地日志目录（cache/Logs 等）为条目列表。 */
 private fun scanLocalLogDir(dir: java.io.File, source: String, sourceColor: Color): List<LogEntry> {
     if (!dir.exists() || !dir.isDirectory) return emptyList()
     return dir.listFiles()
         ?.filter { it.isFile && (it.name.endsWith(".log") || it.name == "crash_log.txt") }
+        // 终端页手敲命令的执行日志（exec_terminal_*）归终端页日志面板专属，不在模块日志总览混显
+        ?.filter { !it.name.startsWith("exec_terminal_") }
         ?.sortedByDescending { it.lastModified() }
         ?.mapNotNull { f ->
             runCatching {
@@ -2694,12 +2898,13 @@ private fun AllLogsTab(onOpenLog: (String) -> Unit) {
             addAll(scanDiagnosticLogs(ctx))
         }
     }
-    // 服务端日志（异步经 Shizuku shell 读取）
-    var serverEntries by remember(refreshKey) { mutableStateOf(emptyList<LogEntry>()) }
-    var serverLoading by remember(refreshKey) { mutableStateOf(true) }
+    // 服务端日志（异步经 Shizuku shell 读取）；首帧先复用上轮进程缓存渲染，后台再扫描校正，避免先空后补的闪烁
+    var serverEntries by remember(refreshKey) { mutableStateOf(ServerLogCache.lastEntries) }
+    var serverLoading by remember(refreshKey) { mutableStateOf(ServerLogCache.lastEntries.isEmpty()) }
     LaunchedEffect(refreshKey) {
         val r = withContext(Dispatchers.IO) { scanServerLogs() }
         serverEntries = r
+        ServerLogCache.lastEntries = r
         serverLoading = false
     }
     val allEntries = localEntries + serverEntries
@@ -2737,7 +2942,7 @@ private fun AllLogsTab(onOpenLog: (String) -> Unit) {
                 Text("全部清空", fontSize = 13.sp)
             }
         }
-        if (serverLoading) {
+        if (serverLoading && allEntries.isEmpty()) {
             Text(
                 "正在读取服务端日志...",
                 fontSize = 13.sp,
@@ -2887,7 +3092,10 @@ private fun AllLogsTab(onOpenLog: (String) -> Unit) {
                                 if (ok) "已删除 ${target.name}" else "删除失败，请确认服务是否在运行",
                                 android.widget.Toast.LENGTH_SHORT
                             ).show()
-                            if (ok) refreshKey++
+                            if (ok) {
+                                ServerLogCache.lastEntries = emptyList()
+                                refreshKey++
+                            }
                         }
                     }
                 }) { Text("删除") }
@@ -2925,6 +3133,7 @@ private fun AllLogsTab(onOpenLog: (String) -> Unit) {
                                 else "已清空，${failed} 个失败",
                                 android.widget.Toast.LENGTH_SHORT
                             ).show()
+                            ServerLogCache.lastEntries = emptyList()
                             refreshKey++
                         }
                     }

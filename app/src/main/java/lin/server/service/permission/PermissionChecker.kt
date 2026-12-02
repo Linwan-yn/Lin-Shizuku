@@ -25,7 +25,10 @@ class PermissionChecker(
             ConfigManager.FLAG_DENIED -> false
             else -> {
                 if (LinApiConstants.isRuntimePermission(key)) {
-                    clientManager.requireClient(uid, pid).allowedMap[key] ?: false
+                    // 会话内允许位 + 仅此一次单次标记，任一命中即放行；进程重建后新记录
+                    // 不继承这两个内存标记，回到询问态。
+                    val record = clientManager.findClient(uid, pid)
+                    record?.allowedMap?.get(key) == true || record?.onetimeMap?.get(key) == true
                 } else {
                     false
                 }

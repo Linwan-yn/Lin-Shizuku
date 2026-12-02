@@ -17,6 +17,9 @@ import rikka.shizuku.Shizuku
  * 90l 轮：启动主体抽为 [tryAutoStart]（companion 共享），
  * 供 BootReceiver（开机广播）与 LinAccessibilityService（无障碍自启）共用；
  * 结束把结果写入 Prefs.lastBootResult，设置页可见，不再"静默空壳"。
+ *
+ * #117：广播不再 `goAsync()` 持有整条自启序列——只拉起 [BootStarterService] 载体后立即返回，
+ * 长序列在服务协程内执行，避免超过后台广播 60s 时限被判 ANR。
  */
 class BootReceiver : BroadcastReceiver() {
 
@@ -32,14 +35,14 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
-        Log.d(TAG, "Auto-start on boot is enabled, starting Shizuku...")
-
         // A5/A6（90n 实现）：启动模式分流——「预热」只初始化 ADB TCP 端口不启动服务端；
         // 「Root脚本」只走 Root 启动；「开机广播」走完整序列（Root→TCP→上次无线端口）
         val mode = runCatching { Prefs.bootMode }.getOrDefault("开机广播")
 
-        val pendingResult = goAsync()
-        tryAutoStart(context, mode = mode) { pendingResult.finish() }
+        // #117：广播立即返回，不持有 pendingResult；完整序列交给 BootStarterService 执行。
+        // I 级日志作为「开机广播到达本包 → 移交载体」链路锚点，便于回归 logcat 取证。
+        Log.i(TAG, "BOOT_COMPLETED received, mode=$mode, delegating to BootStarterService")
+        BootStarterService.start(context, mode)
     }
 
     companion object {
@@ -60,7 +63,7 @@ class BootReceiver : BroadcastReceiver() {
          * 内部 IO 协程，主线程可安全调用。
          *
          * @param mode 启动模式（设置页「开机启动 → 启动模式」），默认完整序列（无障碍自启用）。
-         * @param onDone 序列结束回调（任意线程；BootReceiver 传 pendingResult.finish()）
+         * @param onDone 序列结束回调（任意线程；BootStarterService 传入 stopSelf，无障碍自启可不传）
          */
         fun tryAutoStart(context: Context, mode: String = "开机广播", onDone: (() -> Unit)? = null) {
             if (inFlight) {

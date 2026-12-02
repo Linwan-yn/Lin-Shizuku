@@ -82,7 +82,8 @@ fun AuthAppsScreen() {
     var loading by remember { mutableStateOf(true) }
     var query by remember { mutableStateOf("") }
     var multiSelect by remember { mutableStateOf(false) }
-    val selected = remember { mutableStateListOf<String>() } // packageName
+    // 多选选中键：包名_uid——双开/分身副本同包名不同 uid，纯包名键会串到主实例
+    val selected = remember { mutableStateListOf<String>() }
 
     // 防并发叠加：同一时刻只保留一个加载任务；新任务启动前取消旧任务。
     // clear 放在 IO 返回之后、addAll 之前，确保填充的始终是最新一批结果，
@@ -126,8 +127,8 @@ fun AuthAppsScreen() {
     fun applyBatch(state: Int) {
         if (selected.isEmpty()) return
         scope.launch(Dispatchers.IO) {
-            selected.forEach { pkg ->
-                val app = apps.find { it.packageName == pkg } ?: return@forEach
+            selected.forEach { key ->
+                val app = apps.find { authKey(it) == key } ?: return@forEach
                 when (state) {
                     1 -> ShizukuManager.setAppPermission(app.uid, true, ctx)
                     -1 -> ShizukuManager.setAppPermission(app.uid, false, ctx)
@@ -135,8 +136,8 @@ fun AuthAppsScreen() {
                 }
             }
             withContext(Dispatchers.Main) {
-                selected.forEach { pkg ->
-                    val idx = apps.indexOfFirst { it.packageName == pkg }
+                selected.forEach { key ->
+                    val idx = apps.indexOfFirst { authKey(it) == key }
                     if (idx >= 0) {
                         apps[idx] = apps[idx].copy(
                             state = ShizukuManager.getAppPermissionState(apps[idx].uid, ctx)
@@ -237,7 +238,7 @@ fun AuthAppsScreen() {
                     )
                     TextButton(
                         onClick = {
-                            val addable = filtered.map { it.packageName }.filter { it !in selected }
+                            val addable = filtered.map { authKey(it) }.filter { it !in selected }
                             selected.addAll(addable)
                         }
                     ) { Text("全选") }
@@ -282,10 +283,11 @@ fun AuthAppsScreen() {
                     AppItem(
                         app = app,
                         multiSelect = multiSelect,
-                        checked = app.packageName in selected,
+                        checked = authKey(app) in selected,
                         onToggleSelect = {
-                            if (app.packageName in selected) selected.remove(app.packageName)
-                            else selected.add(app.packageName)
+                            val key = authKey(app)
+                            if (key in selected) selected.remove(key)
+                            else selected.add(key)
                         },
                         onSelectState = { state ->
                             when (state) {
@@ -293,8 +295,8 @@ fun AuthAppsScreen() {
                                 -1 -> ShizukuManager.setAppPermission(app.uid, false, ctx)
                                 else -> ShizukuManager.setAppPermissionAsk(app.uid, ctx)
                             }
-                            // 刷新条目，回读持久化后的真实状态
-                            val idx = apps.indexOfFirst { it.packageName == app.packageName }
+                            // 刷新条目，回读持久化后的真实状态（按 uid 定位，避免串到同包名主实例）
+                            val idx = apps.indexOfFirst { it.uid == app.uid }
                             if (idx >= 0) {
                                 apps[idx] = apps[idx].copy(state = ShizukuManager.getAppPermissionState(app.uid, ctx))
                             }
@@ -305,6 +307,9 @@ fun AuthAppsScreen() {
         }
     }
 }
+
+/** 授权列表条目唯一键：包名_uid（双开/分身副本与主实例同包名、不同 uid）。 */
+private fun authKey(app: AppInfo): String = "${app.packageName}_${app.uid}"
 
 @Composable
 private fun BatchAction(label: String, color: Color, enabled: Boolean, onClick: () -> Unit) {
@@ -377,6 +382,14 @@ private fun AppItem(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1
                 )
+                if (app.isClone) {
+                    Text(
+                        app.profileLabel,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                }
             }
             if (!multiSelect) {
                 Text(

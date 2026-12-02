@@ -3,12 +3,13 @@ package lin
 
 
 object LinApiConstants {
-    /** 1.0.3：服务端 Binder 握手版本（attach-reply-version）。
-     *  1.0.3 新增：notifyServerDied 死亡上报 + 保活底座自动申请；向前兼容旧客户端（apiVersion=-1 回退 12）。 */
-    val SERVER_VERSION = 104
+    /** 1.0.4：服务端 Binder 握手版本（attach-reply-version）。
+     *  1.0.3 新增：notifyServerDied 死亡上报 + 保活底座自动申请；向前兼容旧客户端（apiVersion=-1 回退 12）。
+     *  1.0.4：Binder 分发链路与鉴权闸加固，握手版本号递增以触发旧服务端一致性重启。 */
+    val SERVER_VERSION = 105
 
-    /** 1.0.3：服务端 API 版本名（首页「服务版本」显示）。 */
-    const val API_VERSION_NAME = "1.0.3"
+    /** 1.0.4：服务端 API 版本名（首页「服务版本」显示）。 */
+    const val API_VERSION_NAME = "1.0.4"
 
     const val PERMISSION_KEY = "lin.permissions"
     const val ACTION_FOLLOW_STARTUP = "lin.intent.action.FOLLOW_STELLAR_STARTUP"

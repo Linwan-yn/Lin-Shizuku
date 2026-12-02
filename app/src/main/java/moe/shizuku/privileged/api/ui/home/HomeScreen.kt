@@ -88,13 +88,13 @@ fun HomeScreen(
     val vm: HomeViewModel = viewModel()
     val state by vm.state.collectAsState()
 
-    // 本地 shell 启动命令：短脚本 sh .../start.sh（App 自动生成，app_process 直连
-    // 本应用 base.apk，进程名 Lin_server，中文输出；不经过 liblin.so——
-    // 其内部固定执行 pm path lin.manager，会定向加载 Lin 服务端）
+    // 首页卡片展示 / 手动复制命令：指向外部 start.sh（本地 shell 形式）；
+    // adb 卡片由下方再前缀 "adb shell "。#139：后台各启动通道已改走内嵌命令（见 Starter#getSdcardCommand），
+    // 本卡片命令仅作展示 / 手动参考。
     val localStartCommand = remember {
         try {
-            moe.shizuku.privileged.api.util.Starter.getSdcardCommand(ctx)
-        } catch (_: Throwable) { "sh /sdcard/start.sh" }
+            moe.shizuku.privileged.api.util.Starter.getSdcardScriptCommand(ctx)
+        } catch (_: Throwable) { "sh /storage/emulated/0/Android/data/${ctx.packageName}/start.sh" }
     }
 
     var showStopConfirm by remember { mutableStateOf(false) }

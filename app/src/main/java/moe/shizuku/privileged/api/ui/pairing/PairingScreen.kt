@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
@@ -45,7 +46,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
@@ -59,11 +59,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -90,8 +90,13 @@ fun PairingScreen(onBack: () -> Unit = {}) {
     val pairCode by vm.pairCode.collectAsState()
     val pairingNow by vm.pairingNow.collectAsState()
     val pairError by vm.pairError.collectAsState()
+    // 配对端口完全由 mDNS / 无障碍自动回填，仅上屏展示，不提供手动输入框。
+    val pairingPort by vm.pairingPort.collectAsState()
+    val portStatus by vm.portStatus.collectAsState()
     // 修复：读取 ADB 连接端口（配对卡片展示用，非配对端口）
     val connectPort by vm.connectPort.collectAsState()
+    val connectHost by vm.connectHost.collectAsState()
+    val pairHost by vm.pairHost.collectAsState()
     var showLog by remember { mutableStateOf(false) }
     // 1.1.2 交互打磨：重新配对 / 重新启动都会打断当前正在运行的服务，
     // 必须二次确认，避免误触（原来这两个按钮一直高亮可点，点一下就断连）。
@@ -418,110 +423,84 @@ fun PairingScreen(onBack: () -> Unit = {}) {
                                     // 自动获取显示（无线调试打开即有 _adb-tls-connect 广播）。
                                     // v5.8：六位配对码改 6 个独立数字框（对齐短信验证码 UX）——
                                     // 输入自动前进、退格自动后退、支持整段粘贴、自动聚焦空框
-                                    val focusRequesters = remember { List(6) { FocusRequester() } }
-                                    // 修复：跟踪当前聚焦框，用于高亮边框色彩
-                                    var focusedIndex by remember { mutableStateOf(-1) }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        // 框之间 8dp 间距；weight(1f)+aspectRatio(1f) 让 6 个框
-                                        // 在任何宽度（全屏/小窗）下都等宽圆角正方形，不会溢出
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
-                                    ) {
-                                        repeat(6) { index ->
-                                            val digit = pairCode.getOrNull(index)?.toString() ?: ""
-                                            val isFocused = focusedIndex == index
-                                            val hasDigit = digit.isNotEmpty()
-                                            BasicTextField(
-                                                value = digit,
-                                                onValueChange = { input ->
-                                                    if (input.length > 1) {
-                                                        // 粘贴整段：过滤数字取前 6 位
-                                                        val pasted = input.filter { it.isDigit() }.take(6)
-                                                        vm.setPairCode(pasted)
-                                                        if (pasted.length in 1..5) {
-                                                            focusRequesters[pasted.length].requestFocus()
-                                                        }
-                                                        return@BasicTextField
-                                                    }
-                                                    if (input.isEmpty()) {
-                                                        // Backspace（标准验证码 UX）：
-                                                        // 当前位有值 → 删当前位；当前位空 → 删前一位；
-                                                        // 删除后焦点停在「最后一个有数字的框」，这样再按删除
-                                                        // 就能连续回删（删9→焦点在2→删2→焦点在8…）
-                                                        if (pairCode.isNotEmpty()) {
-                                                            val newCode = if (index < pairCode.length) {
-                                                                pairCode.removeRange(index, index + 1)
-                                                            } else {
-                                                                pairCode.dropLast(1)
-                                                            }
-                                                            vm.setPairCode(newCode)
-                                                            focusRequesters[(newCode.length - 1).coerceAtLeast(0)].requestFocus()
-                                                        }
-                                                        return@BasicTextField
-                                                    }
-                                                    val c = input.last()
-                                                    if (!c.isDigit()) return@BasicTextField
-                                                    // 数字落到「第一个空位」（而非点击位）——
-                                                    // 跳框/乱序输入不再产生中间空格死码；全部填满时替换点击位
-                                                    val sb = StringBuilder(pairCode.padEnd(6, ' '))
-                                                    val firstEmpty = (0 until 6).firstOrNull { sb[it] == ' ' }
-                                                        ?: index.coerceAtMost(5)
-                                                    sb.setCharAt(firstEmpty, c)
-                                                    vm.setPairCode(sb.toString().trimEnd(' '))
-                                                    if (firstEmpty < 5) focusRequesters[firstEmpty + 1].requestFocus()
-                                                },
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .aspectRatio(1f)
-                                                    .focusRequester(focusRequesters[index])
-                                                    .onFocusChanged { focusedIndex = if (it.isFocused) index else -1 }
-                                                    // 色彩：空框未聚焦用可见的淡底+边框（不再透明看不见）；
-                                                    // 已填框 primary 淡底；聚焦框 primary 高亮边框
-                                                    .background(
-                                                        when {
-                                                            hasDigit -> MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-                                                            isFocused -> MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
-                                                            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                                                        },
-                                                        RoundedCornerShape(12.dp)
-                                                    )
-                                                    .border(
-                                                        width = if (isFocused) 2.dp else 1.5.dp,
-                                                        color = when {
-                                                            isFocused -> MaterialTheme.colorScheme.primary
-                                                            hasDigit -> MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                                                            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
-                                                        },
-                                                        shape = RoundedCornerShape(12.dp)
-                                                    ),
-                                                textStyle = TextStyle(
-                                                    fontSize = 22.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    textAlign = TextAlign.Center,
-                                                    color = if (hasDigit) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                                ),
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                                                singleLine = true,
-                                                decorationBox = { inner ->
-                                                    Box(
-                                                        contentAlignment = Alignment.Center,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    ) { inner() }
-                                                }
-                                            )
+                                    // 隐藏单一输入框驱动整串配对码：6 个格子只展示数字、点击聚焦。
+                                    // 单格受控 TextField 存在空框退格不回调、满格受控值回退、焦点错位等
+                                    // IME 机制缺陷；整串由一个隐藏 TextField 接管，追加/退格/粘贴/锁定都在整串层处理。
+                                    val hiddenFocus = remember { FocusRequester() }
+                                    LaunchedEffect(Unit) {
+                                        if (!pairingNow) hiddenFocus.requestFocus()
+                                    }
+                                    // 满 6 位自动提交配对：配对码有时效，不再停在「填满等确认」。
+                                    // ViewModel 内 _pairingNow 防重入，重复触发直接返回。
+                                    LaunchedEffect(pairCode) {
+                                        if (pairCode.length == 6 && !pairingNow) {
+                                            vm.startPairingWithCode()
                                         }
                                     }
-                                    // 自动聚焦当前应填的空框（无障碍自动填码完成后无需手动聚焦）。
-                                    // 仅在码变长（输入/粘贴）时前进到下一个空框；码变短（删除）时
-                                    // 不移动——删除逻辑已手动把焦点设在最后一个有数字的框，
-                                    // 这里若无条件拉回末尾空框会覆盖删除后的连续回删体验。
-                                    var prevCodeLength by remember { mutableStateOf(pairCode.length) }
-                                    LaunchedEffect(pairCode) {
-                                        val idx = pairCode.length
-                                        if (idx > prevCodeLength && idx < 6 && !pairingNow) {
-                                            focusRequesters[idx].requestFocus()
+                                    // 配对失败后焦点回隐藏输入层，键盘保持弹出，可直接敲下一组。
+                                    LaunchedEffect(pairError) {
+                                        if (pairError != null) {
+                                            hiddenFocus.requestFocus()
                                         }
-                                        prevCodeLength = idx
+                                    }
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            // 框之间 8dp 间距；weight(1f)+aspectRatio(1f) 让 6 个框
+                                            // 在任何宽度（全屏/小窗）下都等宽圆角正方形，不会溢出
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                                        ) {
+                                            repeat(6) { index ->
+                                                val digit = pairCode.getOrNull(index)?.toString() ?: ""
+                                                val hasDigit = digit.isNotEmpty()
+                                                // 当前待填位高亮（码长即下一空位）
+                                                val isActive = pairCode.length == index && !hasDigit
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .aspectRatio(1f)
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(
+                                                            when {
+                                                                hasDigit -> MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                                                isActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+                                                                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+                                                            }
+                                                        )
+                                                        .border(
+                                                            width = if (isActive) 2.dp else 1.5.dp,
+                                                            color = when {
+                                                                isActive -> MaterialTheme.colorScheme.primary
+                                                                hasDigit -> MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                                                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
+                                                            },
+                                                            shape = RoundedCornerShape(12.dp)
+                                                        )
+                                                        .clickable { hiddenFocus.requestFocus() },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        digit,
+                                                        fontSize = 22.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        textAlign = TextAlign.Center,
+                                                        color = if (hasDigit) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        // 隐藏输入层：透明文字、不拦截触摸，承接键盘 / 粘贴 / 退格
+                                        BasicTextField(
+                                            value = pairCode,
+                                            onValueChange = { input -> vm.setPairCode(input) },
+                                            modifier = Modifier
+                                                .focusRequester(hiddenFocus)
+                                                .matchParentSize()
+                                                .alpha(0f),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                            singleLine = true,
+                                            decorationBox = { }
+                                        )
                                     }
                                     if (pairError != null) {
                                             val err = pairError
@@ -530,26 +509,68 @@ fun PairingScreen(onBack: () -> Unit = {}) {
                                         }
                                         Spacer(modifier = Modifier.height(10.dp))
 
-                                        Button(
-                                            onClick = { vm.startPairingWithCode() },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            // v4.10：端口可留空——码填满即可点击，端口由
-                                            // mDNS/盲扫自动获取（startPairingWithCode 内部兜底）
-                                            enabled = pairCode.length == 6 && !pairingNow,
-                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                                        ) {
-                                            if (pairingNow) {
+                                        // 满 6 位由上方 LaunchedEffect 自动提交，不放可点的确认按钮；
+                                        // 仅配对进行中展示进度指示。
+                                        if (pairingNow) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
                                                 CircularProgressIndicator(
                                                     modifier = Modifier.size(16.dp),
                                                     strokeWidth = 2.dp,
-                                                    color = Color.White
+                                                    color = MaterialTheme.colorScheme.primary
                                                 )
                                                 Spacer(modifier = Modifier.width(8.dp))
                                                 Text("正在配对...", fontSize = 13.sp)
-                                            } else {
-                                                Text("开始配对", fontSize = 13.sp)
                                             }
                                         }
+
+                                        // 端口状态（自动获取 / 等待广播 / 配对成功）
+                                        if (portStatus.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = portStatus,
+                                                fontSize = 12.sp,
+                                                color = if (portStatus.contains("成功")) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+
+                                        // 配对端口完全由 mDNS / 无障碍自动回填，不再提供手动输入框。
+                                        // 自动获取到端口后展示真实端点 host:port。
+                                        if (pairingPort.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                "配对端点：$pairHost:$pairingPort",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                        }
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        OutlinedButton(
+                                            onClick = { vm.startPairingWithCode() },
+                                            enabled = !pairingNow && pairCode.length == 6,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(if (pairingNow) "配对中…" else "开始配对")
+                                        }
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = "保持系统「无线调试 → 使用配对码配对设备」弹窗显示，App 会在 1~2 秒内通过 mDNS 自动获取配对端口；配对码识别后自动开始配对。",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            lineHeight = 15.sp
+                                        )
+
                                     // 辅助入口：一键跳转系统开发者选项（方便开启无线调试/使用配对码配对）
                                     Spacer(modifier = Modifier.height(8.dp))
                                     OutlinedButton(
@@ -576,7 +597,7 @@ fun PairingScreen(onBack: () -> Unit = {}) {
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        "ADB 连接端口：$connectPort",
+                                        "ADB 连接端点：$connectHost:$connectPort",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = MaterialTheme.colorScheme.primary

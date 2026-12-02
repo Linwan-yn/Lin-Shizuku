@@ -1555,6 +1555,7 @@ private fun BootModeCard(
     rootAvailable: Boolean = true,
     lastBootResult: String = ""
 ) {
+    val cardCtx = LocalContext.current
     val modes = listOf("关闭", "开机广播", "预热", "Root脚本")
     val modeDesc = when (bootMode) {
         "开机广播" -> "通过系统广播在开机时自动启动"
@@ -1671,6 +1672,21 @@ private fun BootModeCard(
                             )
                         )
                     }
+                    // A2：回读无障碍真实状态——实例在线 / 已启用待绑定 / 未启用，三态区分
+                    val a11yRunning = moe.shizuku.privileged.api.core.LinAccessibilityService.isRunning
+                    val a11yEnabled = moe.shizuku.privileged.api.core.LinAccessibilityService.isEnabledInSettings(cardCtx)
+                    val a11yStateText = when {
+                        a11yRunning -> "无障碍服务运行中"
+                        a11yEnabled -> "已在系统启用列表，等待绑定"
+                        else -> "未启用无障碍服务"
+                    }
+                    val a11yStateColor = when {
+                        a11yRunning -> MaterialTheme.colorScheme.primary
+                        a11yEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.error
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(a11yStateText, fontSize = 12.sp, color = a11yStateColor)
                 }
             }
         }

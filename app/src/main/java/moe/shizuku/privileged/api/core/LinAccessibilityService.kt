@@ -1,6 +1,7 @@
 package moe.shizuku.privileged.api.core
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -59,21 +60,28 @@ class LinAccessibilityService : AccessibilityService() {
         // 窗口切换（设置页 → 配对弹窗 / 反向）→ 重置跨事件累积，
         // 防止旧窗口残留的连接端口/码污染新窗口的配对识别
         if (windowId != capturedWindowId) {
-            capturedWindowId = windowId
-            capturedCode = null
-            capturedPort = null
-            capturedTime = 0L
+            synchronized(this) {
+                capturedWindowId = windowId
+                capturedCode = null
+                capturedPort = null
+                capturedTime = 0L
+            }
         }
 
         when (event.eventType) {
             // 轻量主路径：文本变化 / 窗口切换时，只读事件源节点文本（单次正则，主线程微秒级）
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                if (now - lastScanTime < 1000L) return
-                lastScanTime = now
                 val text = event.source?.text?.toString()
                 val code = text?.let { extractCode(it) }
                 val port = text?.let { extractPort(it) }
+                val hasCandidate = code != null || port != null
+                val isStateChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                // 限流修正：新窗口弹出（STATE_CHANGED）或本轮已识别到候选时不限流；
+                // 只有「窗口未变 + 无候选 + 1 秒内重复内容变化」才节流，避免把先到的码/端口
+                // 与后到的另一项错过去、凑不成对。
+                if (!isStateChanged && !hasCandidate && now - lastScanTime < 1000L) return
+                lastScanTime = now
                 if (code != null || port != null) {
                     updateCaptured(code, port)
                     // v4.4：码已识别、端口未识别 → 后台扫同窗口子树补齐配对端口
@@ -94,7 +102,7 @@ class LinAccessibilityService : AccessibilityService() {
                 }
                 // 单节点无果且是新窗口弹出（STATE_CHANGED）：后台线程扫 source 子树（前 4 层），
                 // 主线程不做任何树遍历，杜绝「应用没有响应」ANR
-                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                if (isStateChanged) {
                     val source = event.source ?: return
                     Thread {
                         runCatching {
@@ -112,36 +120,43 @@ class LinAccessibilityService : AccessibilityService() {
 
     /** 累积码/端口（限当前窗口）：v4.5「成对判定」——只有码+端口齐才写入 prefs 并广播；
      *  单码/单端口仅暂存（90 秒过期），MT 应用信息页「版本号 202706」等 6 位数字干扰
-     *  永远只停留在暂存层，不会误填进配对页。 */
+     *  永远只停留在暂存层，不会误填进配对页。
+     *  临界区：主线程事件与后台补齐线程都会写入，captured* 字段读写加同一把锁，
+     *  避免跨线程可见性缺失与读-改-写竞态。 */
     private fun updateCaptured(code: String?, port: String?) {
-        // 1.1.2：本应用版本号（202732）本身也是 6 位数字，出现在其他 App 的界面里
-        // （对话截图、应用信息页「版本号 202732」）时会被 extractCode 当成配对码暂存，
-        // 之后同窗口一旦识别到端口就会拼成一个错误的配对码并自动配对。
-        // 版本号只可能是本机当前版本，直接丢弃，不进暂存层。
-        val filteredCode = code?.takeIf {
-            it != moe.shizuku.privileged.api.BuildConfig.VERSION_CODE.toString()
+        val broadcast = synchronized(this) {
+            // 1.1.2：本应用版本号（202732）本身也是 6 位数字，出现在其他 App 的界面里
+            // （对话截图、应用信息页「版本号 202732」）时会被 extractCode 当成配对码暂存，
+            // 之后同窗口一旦识别到端口就会拼成一个错误的配对码并自动配对。
+            // 版本号只可能是本机当前版本，直接丢弃，不进暂存层。
+            val filteredCode = code?.takeIf {
+                it != moe.shizuku.privileged.api.BuildConfig.VERSION_CODE.toString()
+            }
+            // 90 秒过期重置（配对弹窗生命周期短，防旧弹窗的码/端口残留污染新弹窗）
+            if (System.currentTimeMillis() - capturedTime > 90_000L) {
+                capturedCode = null
+                capturedPort = null
+            }
+            filteredCode?.let { capturedCode = it }
+            port?.let { capturedPort = it }
+            capturedTime = System.currentTimeMillis()
+            val c = capturedCode ?: return
+            val p = capturedPort
+            if (p == null) {
+                // 只有码没有端口：不写 prefs 不广播（无法确证是配对弹窗；版本号干扰即属此类），
+                // 等待同窗口后续事件/后台补齐端口后成对再触发；补不到则由 mDNS 通道/手动兜底。
+                DiagnosticLog.append("[配对] 无障碍识别到疑似配对码 $c（同窗口未发现端口，等待补齐或由 mDNS/手动兜底）")
+                return
+            }
+            Prefs.pendingPairCode = c
+            Prefs.pendingPairPort = p
+            DiagnosticLog.append("[配对] 无障碍检测到系统配对码 $c + 配对端口 $p，自动配对中")
+            true
         }
-        // 90 秒过期重置（配对弹窗生命周期短，防旧弹窗的码/端口残留污染新弹窗）
-        if (System.currentTimeMillis() - capturedTime > 90_000L) {
-            capturedCode = null
-            capturedPort = null
-        }
-        filteredCode?.let { capturedCode = it }
-        port?.let { capturedPort = it }
-        capturedTime = System.currentTimeMillis()
-        val c = capturedCode ?: return
-        val p = capturedPort
-        if (p == null) {
-            // 只有码没有端口：不写 prefs 不广播（无法确证是配对弹窗；版本号干扰即属此类），
-            // 等待同窗口后续事件/后台补齐端口后成对再触发；补不到则由 mDNS 通道/手动兜底。
-            DiagnosticLog.append("[配对] 无障碍识别到疑似配对码 $c（同窗口未发现端口，等待补齐或由 mDNS/手动兜底）")
-            return
-        }
-        Prefs.pendingPairCode = c
-        Prefs.pendingPairPort = p
-        DiagnosticLog.append("[配对] 无障碍检测到系统配对码 $c + 配对端口 $p，自动配对中")
-        runCatching {
-            sendBroadcast(Intent(ACTION_AUTO_PAIR_CODE).setPackage(packageName))
+        if (broadcast) {
+            runCatching {
+                sendBroadcast(Intent(ACTION_AUTO_PAIR_CODE).setPackage(packageName))
+            }
         }
     }
 
@@ -190,6 +205,8 @@ class LinAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // A2：实例真正被系统 bind → 在线标志置位，供 UI/管理器回读「服务是否真正在线」。
+        isRunning = true
         // 兜底：Service 被系统直接 bind 时（direct boot），Application 可能还没跑过
         // Prefs.init，这里再试一次；失败则后续逻辑由 isReady 守卫。
         runCatching { Prefs.init(this) }
@@ -211,6 +228,8 @@ class LinAccessibilityService : AccessibilityService() {
     /** 90bb：服务被系统关闭（强杀/省电回收）时尽力立即回写 Settings.Secure——
      *  进程被 kill 时 onDestroy 不一定触发，但触发时能提前恢复，不必等 15s 心跳。 */
     override fun onDestroy() {
+        // A2：实例销毁 → 在线标志清位（列表启用态由下面的回写逻辑另算，二者不混同）。
+        isRunning = false
         runCatching {
             val serviceName = packageName + "/.core.LinAccessibilityService"
             val current = android.provider.Settings.Secure.getString(
@@ -245,5 +264,26 @@ class LinAccessibilityService : AccessibilityService() {
         /** 扫描限流时间戳——配对码检测无需高频，限制开销防拖慢系统 UI。 */
         @Volatile
         private var lastScanTime: Long = 0L
+
+        /** A2：无障碍服务实例是否真正在线（onServiceConnected 置位 / onDestroy 清位）。
+         *  注意这与「系统启用列表里是否登记本服务」是两回事：列表有记录但实例可能未 bind。 */
+        @Volatile
+        var isRunning: Boolean = false
+
+        /** 本应用无障碍服务在 Settings.Secure 中的注册名。 */
+        fun serviceName(ctx: Context): String =
+            ctx.packageName + "/.core.LinAccessibilityService"
+
+        /** A2：回读系统启用列表是否包含本服务（仅代表"已启用"，不代表实例在线）。 */
+        fun isEnabledInSettings(ctx: Context): Boolean = runCatching {
+            val current = android.provider.Settings.Secure.getString(
+                ctx.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: ""
+            current.split(":")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != "null" }
+                .contains(serviceName(ctx))
+        }.getOrDefault(false)
     }
 }

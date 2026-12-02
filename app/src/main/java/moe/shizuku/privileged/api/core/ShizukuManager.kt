@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.os.IBinder
@@ -56,6 +57,8 @@ object ShizukuManager {
     private const val FLAG_ALLOWED = 1 shl 1
     private const val FLAG_DENIED = 1 shl 2
     private const val MASK_PERMISSION = FLAG_ALLOWED or FLAG_DENIED
+    /** UserHandle.PER_USER_RANGE：uid / 该值 = 所属用户号（0=主用户，999=双开副本）。 */
+    private const val USER_PER_USER_RANGE = 100000
 
     private var serviceBinder: IBinder? = null
     private var serviceConnection: ServiceConnection? = null
@@ -84,7 +87,7 @@ object ShizukuManager {
     /**
      * 1.1.2：确保本应用已持有 WRITE_SECURE_SETTINGS。
      *
-     * 服务启动命令（Starter.getAdbShellCommand / start.sh）与服务端 ManagerGrantHelper
+     * 服务启动命令（Starter.getAdbShellCommand，内嵌 native/app_process）与服务端 ManagerGrantHelper
      * 都授予过一次；这里在应用已连上服务后再兜底补一次，覆盖：
      *  - 服务在安装本版之前就已启动（启动命令没机会执行）；
      *  - 授权时权限尚未在 AndroidManifest 声明（pm grant 静默无效）。
@@ -94,6 +97,8 @@ object ShizukuManager {
         if (moe.shizuku.privileged.api.util.WirelessDebugController.hasWriteSecureSettings(ctx)) {
             return true
         }
+        // 1.1.6 降噪：无 root 的 shell 通道无权授予该权限，pm grant 必败，不再白跑一条命令
+        if (!isRooted()) return false
         return try {
             runCommand(
                 "/system/bin/pm grant ${ctx.packageName} " +
@@ -194,6 +199,23 @@ object ShizukuManager {
         if (isLinServerRunning()) lin.Lin.sELinuxContext else Shizuku.getSELinuxContext()
     } catch (_: Throwable) { null }
 
+    /**
+     * #130：枚举正在运行的 Lin/Stellar 服务端进程，返回其中以 root(uid 0) 运行的 PID 列表。
+     * 仅只读 ps 枚举；旧服务为 shell(2000) 时不在此列。探测通道不可用或解析失败返回空列表，
+     * 不阻断启动（由调用方按「无残留」继续）。
+     */
+    suspend fun probeRootServerPids(): List<String> {
+        if (!isLinServerRunning() && !isRunningCompat()) return emptyList()
+        val out = runCommand(
+            "ps -A -o PID,UID,CMD 2>/dev/null | grep -E 'Lin_server|Stellar_server' | grep -v grep",
+            ExecIdentity.AUTO
+        )
+        return out.lines().mapNotNull { line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size >= 2 && parts[1] == "0") parts[0] else null
+        }
+    }
+
     // ---------- 执行身份（68 轮：适配 com.android.shell） ----------
 
     /**
@@ -286,17 +308,50 @@ object ShizukuManager {
     @Volatile
     private var rootedCache: Boolean? = null
 
+    /** 探测为无 root 后的短 TTL：避免开机早期一次未就绪被永久钉死，同时避免每次调用都 exec su 卡顿。 */
+    @Volatile
+    private var lastFalseProbeAt: Long = 0L
+    private val ROOT_FALSE_TTL_MS = 10_000L
+
+    /**
+     * Root 探测：先看 PATH 下有无 su 文件，再实际拉起 `su -c true` 验证可授权可用
+     * （KernelSU/Magisk 的 su 路径未必在传统扫描目录，仅查文件会漏判）。
+     * 探测为 true 长期缓存；探测为 false 不长期缓存，10s 内节流返回 false，过后允许重试。
+     */
     fun isRooted(): Boolean {
         rootedCache?.let { return it }
-        val r = try {
+        val now = System.currentTimeMillis()
+        if (now - lastFalseProbeAt < ROOT_FALSE_TTL_MS) return false
+        val r = probeRoot()
+        if (r) {
+            rootedCache = true
+        } else {
+            lastFalseProbeAt = now
+        }
+        return r
+    }
+
+    private fun probeRoot(): Boolean {
+        val fileSu = try {
             System.getenv("PATH")
                 ?.split(File.pathSeparatorChar)
                 ?.any { File("$it/su").exists() } == true
         } catch (_: Throwable) {
             false
         }
-        rootedCache = r
-        return r
+        if (fileSu) return true
+        return try {
+            val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", "true"))
+            val finished = proc.waitFor(1_500, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroy()
+                false
+            } else {
+                proc.exitValue() == 0
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -608,19 +663,28 @@ object ShizukuManager {
         class LinConfigPkgEntry {
             @com.google.gson.annotations.SerializedName("permissions")
             var permissions: MutableMap<String, Int>? = null
+
+            @com.google.gson.annotations.SerializedName("packages")
+            var packages: MutableList<String>? = null
         }
         // 服务端授权记录的 uid→state 映射（byServerAuth 填充）
         var serverAuthStateMap: Map<Int, Int> = emptyMap()
+        // 服务端授权记录的 uid→持久化包名（双开/分身副本在当前用户 pm 查不到时兜底用）
+        val serverEntryMap = mutableMapOf<Int, LinConfigPkgEntry>()
         // 生态应用标准特征：声明的权限中包含 Shizuku API 权限（新版 V23 或旧版 V22/API）
         val shizukuPerms = setOf(
             "moe.shizuku.manager.permission.API_V23",
             "moe.shizuku.manager.permission.API_V22",
             "moe.shizuku.manager.permission.API"
         )
-        // 1) 权限声明匹配（正常 ROM 的标准路径）
+        // 统一内部条目：包名 + uid + 可选 ApplicationInfo（缺 info 时按包名二次解析）
+        class Resolved(val pkg: String, val uid: Int, val info: ApplicationInfo?)
+
+        // 1) 权限声明匹配（正常 ROM 的标准路径，仅当前用户可见包）
         val byPerm = runCatching {
             pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
                 .filter { it.requestedPermissions?.any { p -> p in shizukuPerms } == true }
+                .mapNotNull { pi -> pi.applicationInfo?.let { Resolved(pi.packageName, it.uid, it) } }
         }.getOrDefault(emptyList())
 
         // 90by：补充「服务端有授权记录但未声明权限」的应用（rish 模式等）
@@ -637,6 +701,7 @@ object ShizukuManager {
             val uidMap: MutableMap<Int, LinConfigPkgEntry> = com.google.gson.Gson().fromJson(packagesJson, type) ?: return@runCatching emptyList()
             val authUids = uidMap.keys.toSet()
             if (authUids.isEmpty()) return@runCatching emptyList()
+            serverEntryMap.putAll(uidMap)
             // 建立 uid → state 映射（从 permissions map 解析）
             serverAuthStateMap = uidMap.mapValues { (_, entry) ->
                 val perms = entry.permissions ?: mutableMapOf()
@@ -650,57 +715,91 @@ object ShizukuManager {
                     else -> 2  // 有记录但未决定 → 询问
                 }
             }
-            pm.getInstalledPackages(0)
-                .filter { it.applicationInfo?.uid in authUids }
+            // 用 getInstalledApplications(GET_META_DATA) 而非 getInstalledPackages(0)：
+            // 部分 ROM 下后者返回的 PackageInfo.applicationInfo 为 null，按 uid 过滤会把已安装
+            // 授权应用整体漏掉，条目退化到兜底分支显示包名末段 + 首字母占位块。
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { it.uid in authUids }
+                .map { Resolved(it.packageName, it.uid, it) }
         }.getOrDefault(emptyList())
-
-        // 合并去重（按包名）
-        val merged = (byPerm + byServerAuth).distinctBy { it.packageName }
 
         // 2) 本地授权记录 uid 兜底：部分 ROM 剥离 requestedPermissions 时，
         //    仍按"用户曾授权/设置过的应用"显示，避免列表为空或混入全部已安装应用
-        val packages = if (merged.isNotEmpty()) {
-            merged
-        } else {
-            val authUids = ctx.getSharedPreferences("auth_state", Context.MODE_PRIVATE)
-                .all.keys.mapNotNull { it.removePrefix("uid_").toIntOrNull() }
-                .toSet()
+        val localAuthUids = ctx.getSharedPreferences("auth_state", Context.MODE_PRIVATE)
+            .all.keys.mapNotNull { it.removePrefix("uid_").toIntOrNull() }.toSet()
+        val byLocal = if ((byPerm + byServerAuth).isEmpty()) {
             runCatching {
                 pm.getInstalledApplications(PackageManager.GET_META_DATA)
-                    .filter { it.uid in authUids }
-                    .mapNotNull { pi -> pm.getPackageInfo(pi.packageName, 0) }
+                    .filter { it.uid in localAuthUids }
+                    .map { Resolved(it.packageName, it.uid, it) }
             }.getOrDefault(emptyList())
+        } else emptyList()
+
+        // 合并去重：按 uid 而非包名——双开/分身副本与主实例同包名、不同 uid，必须分别成行，
+        // 否则副本条目被主实例掩盖，无法单独授权（A3）。
+        val merged = (byPerm + byServerAuth + byLocal).distinctBy { it.uid }
+
+        val result = mutableListOf<AppInfo>()
+        val seenUids = mutableSetOf<Int>()
+        // 包名 → 主实例已解析的名称/图标：副本与主实例同 APK、同包名，应用资源一致，
+        // 副本兜底时复用，避免退化成包名末段与首字母占位块。
+        val labelByPkg = mutableMapOf<String, Pair<String, Drawable?>>()
+
+        // 名称/图标解析：优先已有 ApplicationInfo；缺失时按包名二次 getApplicationInfo，
+        // 都取不到才退化为包名末段、图标 null（UI 走首字母占位块）。
+        fun resolveLabelIcon(pkg: String, info: ApplicationInfo?): Pair<String, Drawable?> {
+            val resolved = info ?: runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+            val label = if (resolved != null) {
+                runCatching { pm.getApplicationLabel(resolved).toString() }.getOrDefault(null)
+            } else null
+            val icon = if (resolved != null) {
+                runCatching { pm.getApplicationIcon(resolved) }.getOrNull()
+            } else null
+            return (label ?: pkg.substringAfterLast('.')) to icon
         }
 
-        // 按包名去重：同一应用（HyperOS 双开/分身副本 uid 不同但包名相同）只显示一次，
-        // 优先保留服务端已授权（允许）的条目，避免重复条目与计数虚增
-        val deduped = packages.groupBy { it.applicationInfo?.packageName ?: "" }
-            .map { (_, list) ->
-                list.maxByOrNull { pi ->
-                    when (getAppPermissionState(pi.applicationInfo?.uid ?: -1, ctx)) {
-                        1 -> 3   // 允许：优先保留（副本 uid 已授权时也要显示为允许）
-                        2 -> 2   // 询问
-                        -1 -> 1  // 拒绝
-                        else -> 0
-                    }
-                } ?: list.first()
-            }
-
-        deduped.mapNotNull { packageInfo ->
-            val appInfo = packageInfo.applicationInfo ?: return@mapNotNull null
+        for (app in merged) {
+            // 排除管理器自身：自身不进授权列表、不计入已允许数，避免被当成普通客户端改询问/拒绝
+            if (app.pkg == ctx.packageName) continue
+            if (!seenUids.add(app.uid)) continue
+            val (appName, appIcon) = resolveLabelIcon(app.pkg, app.info)
+            labelByPkg[app.pkg] = appName to appIcon
             // 1.1.2：以服务端实时 flags 为准，快照（packagesJson）只做兜底。
             // 反过来（快照优先）在覆盖安装后会读到过期快照，整片列表显示成「询问」，
             // 与实际授权（应用 attach 时拿到的 granted）自相矛盾。
-            val liveState = getAppPermissionState(appInfo.uid, ctx)
-            val state = if (liveState != 0) liveState else (serverAuthStateMap[appInfo.uid] ?: 0)
-            AppInfo(
-                packageName = appInfo.packageName,
-                name = pm.getApplicationLabel(appInfo).toString(),
-                icon = try { pm.getApplicationIcon(appInfo) } catch (_: Throwable) { null },
+            val liveState = getAppPermissionState(app.uid, ctx)
+            val state = if (liveState != 0) liveState else (serverAuthStateMap[app.uid] ?: 0)
+            result += AppInfo(
+                packageName = app.pkg,
+                name = appName,
+                icon = appIcon,
                 state = state,
-                uid = appInfo.uid
+                uid = app.uid,
+                userHandle = app.uid / USER_PER_USER_RANGE
             )
-        }.sortedBy { it.name.lowercase() }
+        }
+
+        // 分身/历史记录兜底：副本属于非主用户（如双开 user 999），当前用户 PackageManager 枚举不到，
+        // 但服务端持久表按真实 uid 存了包名；名称/图标优先复用主实例同包名条目，主实例不在
+        // 列表时再按包名二次解析，仍取不到才退化为包名末段 + 首字母占位。
+        for ((uid, entry) in serverEntryMap) {
+            if (!seenUids.add(uid)) continue
+            val pkg = entry.packages?.firstOrNull() ?: continue
+            if (pkg == ctx.packageName) continue
+            val state = serverAuthStateMap[uid] ?: getAppPermissionState(uid, ctx)
+            val main = labelByPkg[pkg]
+            val (name, icon) = main ?: resolveLabelIcon(pkg, null)
+            result += AppInfo(
+                packageName = pkg,
+                name = name,
+                icon = icon,
+                state = state,
+                uid = uid,
+                userHandle = uid / USER_PER_USER_RANGE
+            )
+        }
+
+        result.sortedBy { it.name.lowercase() }
     }
 
     /** 应用图标内存缓存（避免每次刷新重复加载 462 个图标）。 */
@@ -787,7 +886,16 @@ object ShizukuManager {
         return ctx?.getSharedPreferences("auth_state", Context.MODE_PRIVATE)
     }
 
+    /** uid 是否属于管理器自身包名（自身永不参与授权改写/计数）。 */
+    private fun isSelfUid(uid: Int, ctx: Context?): Boolean {
+        if (ctx == null || uid < 0) return false
+        return runCatching {
+            ctx.packageManager.getPackagesForUid(uid)?.contains(ctx.packageName) == true
+        }.getOrDefault(false)
+    }
+
     fun setAppPermission(uid: Int, allowed: Boolean, ctx: Context? = null) {
+        if (isSelfUid(uid, ctx)) return
         // 先写本地持久化（服务未运行时也能保留授权决定）
         localAuthPrefs(ctx)?.edit()?.putInt("uid_$uid", if (allowed) 1 else -1)?.apply()
         // Lin-Shizuku 服务端（configManager 权威）优先：双写 lin + shizuku 两个权限名，
@@ -815,6 +923,7 @@ object ShizukuManager {
 
     /** 恢复「询问」状态：清除服务端权限标志与本地持久化记录。 */
     fun setAppPermissionAsk(uid: Int, ctx: Context? = null) {
+        if (isSelfUid(uid, ctx)) return
         localAuthPrefs(ctx)?.edit()?.remove("uid_$uid")?.apply()
         if (isLinServerRunning()) {
             try {
@@ -925,10 +1034,11 @@ object ShizukuManager {
                 if (n >= 0) return@withContext n
             } catch (_: Throwable) {}
         }
-        // 兜底：本地已允许（ALLOWED）记录数
+        // 兜底：本地已允许（ALLOWED）记录数（排除管理器自身 uid）
         try {
             val prefs = localAuthPrefs(ctx) ?: return@withContext 0
-            prefs.all.values.count { it is Int && it == 1 }
+            val selfUid = ctx.applicationInfo?.uid ?: -1
+            prefs.all.entries.count { it.key != "uid_$selfUid" && it.value is Int && it.value == 1 }
         } catch (_: Throwable) { 0 }
     }
 

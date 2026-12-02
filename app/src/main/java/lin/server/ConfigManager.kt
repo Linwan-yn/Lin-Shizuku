@@ -184,6 +184,13 @@ class ConfigManager {
         workerHandler.postDelayed(mWriteRunner, WRITE_DELAY)
     }
 
+    /** 立即落盘（不等 WRITE_DELAY）：用于卸载残留清扫等需要尽快让客户端读到新表的场景。 */
+    private fun scheduleWriteNowLocked() {
+        if (!configLoadedFromManager) return
+        workerHandler.removeCallbacks(mWriteRunner)
+        workerHandler.post(mWriteRunner)
+    }
+
     private fun findLocked(uid: Int): PackageEntry? {
         return config.packages[uid]
     }
@@ -205,11 +212,12 @@ class ConfigManager {
         }
     }
 
-    /** 已授权应用数：任一权限为 GRANTED 的 uid 计数（避免 stellar+shizuku 双权限重复计数）。 */
+    /** 已授权应用数：任一权限为 GRANTED 的 uid 计数（避免 stellar+shizuku 双权限重复计数）；排除管理器自身条目。 */
     fun getAuthorizedUidCount(): Int {
         synchronized(this) {
             return config.packages.values.count { entry ->
-                entry.permissions.values.any { it == FLAG_GRANTED }
+                !entry.packages.contains(ServerConstants.MANAGER_APPLICATION_ID) &&
+                    entry.permissions.values.any { it == FLAG_GRANTED }
             }
         }
     }
@@ -336,8 +344,20 @@ class ConfigManager {
         scheduleWriteLocked()
     }
 
+    /** uid 是否归属管理器自身包名（自身权限位不允许被改写/落库）。 */
+    private fun isManagerUid(uid: Int): Boolean {
+        return runCatching {
+            PackageManagerApis.getPackagesForUidNoThrow(uid)
+                ?.contains(ServerConstants.MANAGER_APPLICATION_ID) == true
+        }.getOrDefault(false)
+    }
+
     fun updatePermission(uid: Int, permission: String, newFlag: Int) {
         synchronized(this) {
+            if (isManagerUid(uid)) {
+                LOGGER.i("跳过管理器自身权限写入: uid=%d, permission=%s", uid, permission)
+                return
+            }
             updatePermissionLocked(uid, permission, newFlag)
         }
     }
@@ -352,6 +372,44 @@ class ConfigManager {
         synchronized(this) {
             removeLocked(uid)
         }
+    }
+
+    /** 上次惰性清扫时间戳，避免高频查询每次都全表遍历 PMS。 */
+    @Volatile
+    private var lastSweepMs: Long = 0L
+
+    /**
+     * 清扫已卸载 / 已移除副本的残留授权条目。
+     * 双开副本关闭（如 User 999 移除）后，服务端常驻期间持久表仍残留该 uid；init 只在启动时清一次，
+     * 运行时卸载不会触发。这里按 uid 向 PMS 反查包名：uid 已无包、或条目记录的包名均不在返回集合，
+     * 判定条目已失效并移除，有变更则回写 manager prefs，客户端快照兜底循环随之不再补出残留。
+     */
+    fun sweepRemovedUids() {
+        synchronized(this) {
+            var changed = false
+            for ((uid, entry) in LinkedHashMap(config.packages)) {
+                val packages = runCatching {
+                    PackageManagerApis.getPackagesForUidNoThrow(uid)
+                }.getOrDefault(emptyList())
+                val gone = packages.isEmpty() || entry.packages.none { packages.contains(it) }
+                if (gone) {
+                    LOGGER.i("清扫已卸载 uid=%d 残留授权条目: packages=%s", uid, entry.packages)
+                    config.packages.remove(uid)
+                    permissionCache.remove(uid)
+                    changed = true
+                }
+            }
+            // 残留移除后立即落盘，缩短客户端下次扫描读到旧表的窗口。
+            if (changed) scheduleWriteNowLocked()
+        }
+    }
+
+    /** 节流版清扫：距上次超过 [SWEEP_INTERVAL_MS] 才真正遍历，供高频查询入口惰性触发。 */
+    fun sweepRemovedUidsThrottled() {
+        val now = System.currentTimeMillis()
+        if (now - lastSweepMs < SWEEP_INTERVAL_MS) return
+        lastSweepMs = now
+        sweepRemovedUids()
     }
 
     fun isShizukuCompatEnabled(): Boolean {
@@ -409,6 +467,9 @@ class ConfigManager {
         const val FLAG_ASK: Int = 0
         const val FLAG_GRANTED: Int = 1
         const val FLAG_DENIED: Int = 2
+
+        /** 惰性清扫最小间隔（毫秒），避免高频权限查询反复全表遍历 PMS；广播未送达时的兜底间隔。 */
+        private const val SWEEP_INTERVAL_MS: Long = 10_000L
 
         private val GSON_IN: Gson = GsonBuilder().create()
         private val GSON_OUT: Gson = GsonBuilder()

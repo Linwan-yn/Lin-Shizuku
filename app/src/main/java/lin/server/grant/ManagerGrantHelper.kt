@@ -6,9 +6,21 @@ import android.provider.Settings
 import rikka.hidden.compat.PermissionManagerApis
 import lin.server.ServerConstants.MANAGER_APPLICATION_ID
 import lin.server.util.Logger
+import java.io.File
 
 object ManagerGrantHelper {
     private val LOGGER = Logger("ManagerGrantHelper")
+
+    /**
+     * 当前进程是否可提权授予权限：uid=0（root），或系统里存在可执行 su。
+     * 纯 shell(2000) 且无 su 时，shell 域无权授予 WRITE_SECURE_SETTINGS，
+     * pm grant 必然 SecurityException，su 兜底也找不到二进制。
+     */
+    private fun canElevate(): Boolean {
+        if (android.os.Process.myUid() == 0) return true
+        return listOf("/system/bin/su", "/system/xbin/su", "/system/sbin/su", "/sbin/su")
+            .any { runCatching { File(it).exists() }.getOrDefault(false) }
+    }
 
     fun grantWriteSecureSettings(managerAppId: Int) {
         try {
@@ -17,44 +29,41 @@ object ManagerGrantHelper {
                 return
             }
 
+            // 1.1.6 降噪：shell 身份且无 root/su 时直接跳过——不再刷两轮必败的 pm grant
+            // 与找不到二进制的 su 兜底。该权限只影响系统开关/无障碍/保活，不影响已建立的服务。
+            if (!canElevate()) {
+                LOGGER.w("无 root/su（shell 身份），跳过 WRITE_SECURE_SETTINGS 授予；不影响已建立的服务")
+                return
+            }
+
             LOGGER.i("Granting WRITE_SECURE_SETTINGS to manager...")
             var granted = false
             var lastResult = ""
-            // 1.1.2：原实现只 exec 一次且不检查退出码，失败也记 "completed"——
-            // 权限没拿到却看不出来。改为绝对路径 + 退出码 + 授权结果复核 + 两次重试。
-            for (attempt in 1..2) {
+
+            if (android.os.Process.myUid() == 0) {
+                // root 域直接授予；以系统复核为准，不看 pm 退出码
                 val (code, out) = execGrant(
                     "/system/bin/pm", "grant", MANAGER_APPLICATION_ID,
                     Manifest.permission.WRITE_SECURE_SETTINGS
                 )
                 lastResult = "exit=$code ${out.take(120)}"
-                // 1.1.2（关键修正）：pm 包装脚本在 SecurityException 时也可能返回 0，
-                // 退出码不可信——权限未在 AndroidManifest 声明时就是「exit=0 但始终 DENIED」，
-                // 日志照样打印 completed，界面上却一直未授予。一律以系统查询结果为准。
-                if (isGranted(managerAppId)) {
-                    granted = true
-                    break
-                }
-                LOGGER.w("pm grant 第 %d 次未生效: %s", attempt, lastResult)
-                Thread.sleep(600)
-            }
-            // Root 兜底：pm grant 在个别 ROM 的 shell 域会被 SELinux 拒绝
-            if (!granted) {
+                granted = isGranted(managerAppId)
+            } else {
+                // shell + 存在 su：跳过 shell 域必败的 pm grant，直接 su 提权授予
                 val (code, out) = execGrant(
                     "/system/bin/su", "-c",
                     "/system/bin/pm grant $MANAGER_APPLICATION_ID ${Manifest.permission.WRITE_SECURE_SETTINGS}"
                 )
-                if (isGranted(managerAppId)) {
-                    granted = true
-                } else {
-                    LOGGER.w("su grant 未生效: exit=%d %s", code, out.take(120))
-                }
+                lastResult = "exit=$code ${out.take(120)}"
+                granted = isGranted(managerAppId)
+                if (!granted) LOGGER.w("su grant 未生效: exit=%d %s", code, out.take(120))
             }
 
             if (granted) LOGGER.i("WRITE_SECURE_SETTINGS grant completed")
-            else LOGGER.e("WRITE_SECURE_SETTINGS grant failed: $lastResult")
+            else LOGGER.w("WRITE_SECURE_SETTINGS grant 未生效: %s", lastResult)
         } catch (e: Throwable) {
-            LOGGER.e(e, "Failed to grant WRITE_SECURE_SETTINGS")
+            // 降级为 WARN 提示，不再以 E 级堆栈刷屏；授权失败不阻断已建立的服务
+            LOGGER.w(e, "Failed to grant WRITE_SECURE_SETTINGS（非致命）")
         }
     }
 

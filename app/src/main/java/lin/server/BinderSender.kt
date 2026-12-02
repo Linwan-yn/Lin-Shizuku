@@ -20,6 +20,7 @@ import lin.server.util.Logger
 import lin.server.util.PackageManagerCompat
 import lin.server.util.ProviderDiscovery
 import lin.server.util.UserHandleCompat.PER_USER_RANGE
+import java.util.LinkedHashSet
 import kotlin.system.exitProcess
 
 object BinderSender {
@@ -307,7 +308,7 @@ object BinderSender {
         }
 
         companion object {
-            private val PID_LIST: MutableList<Int> = ArrayList()
+            private val PID_LIST: MutableSet<Int> = LinkedHashSet()
         }
     }
 
@@ -417,7 +418,7 @@ object BinderSender {
         }
 
         companion object {
-            private val UID_LIST: MutableList<Int> = ArrayList()
+            private val UID_LIST: MutableSet<Int> = LinkedHashSet()
             /** 管理器 UID 变化检测的最近查询时间戳（降频用） */
             private var lastManagerCheck: Long = 0L
         }

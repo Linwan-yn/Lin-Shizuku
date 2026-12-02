@@ -51,6 +51,8 @@ class PermissionRequestReceiver : BroadcastReceiver() {
             putExtra("pid", pid)
             putExtra("requestCode", requestCode)
             putExtra("permission", "shizuku")
+            // 通知通道不带 applicationInfo，把包名传给 Activity 回退解析标签/图标
+            putExtra("packageName", packageName)
         }
 
         val pendingIntent = PendingIntent.getActivity(

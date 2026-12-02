@@ -66,16 +66,20 @@ class PermissionManager(
     fun grantRuntimePermission(packageName: String, permissionName: String, userId: Int) {
         try {
             PermissionManagerApis.grantRuntimePermission(packageName, permissionName, userId)
+            LOGGER.i("grantRuntimePermission 成功: $packageName $permissionName")
         } catch (e: Exception) {
-            throw RuntimeException("授予权限失败: ${e.message}", e)
+            // Shell(2000) 身份无 GRANT_RUNTIME_PERMISSIONS 属能力边界的预期拒绝，
+            // 降级 WARN 不阻断已建立的服务；不再包装成 RuntimeException 向上冒成致命错误。
+            LOGGER.w(e, "grantRuntimePermission 未生效: $packageName $permissionName (${e.javaClass.simpleName})")
         }
     }
 
     fun revokeRuntimePermission(packageName: String, permissionName: String, userId: Int) {
         try {
             PermissionManagerApis.revokeRuntimePermission(packageName, permissionName, userId)
+            LOGGER.i("revokeRuntimePermission 成功: $packageName $permissionName")
         } catch (e: Exception) {
-            throw RuntimeException("撤销权限失败: ${e.message}", e)
+            LOGGER.w(e, "revokeRuntimePermission 未生效: $packageName $permissionName (${e.javaClass.simpleName})")
         }
     }
 }

@@ -38,6 +38,18 @@ private const val KILL_OLD_PID_PREFIX =
         "sleep 1; "
 
 /**
+ * D9：把命令安全嵌入 `su -c "..."` 的双引号里。`$` 必须转义成 `\$`——外层 shell 先解析一层，
+ * 转义后 su 拿到的才是带 `$` 的原文，内部 `$APK`/`$(...)` 才由 su 的子 shell 继续展开。
+ * 旧实现直接拼 `su -c "${baseCmd}"`，fallback 命令里含 `APK="..."` 的双引号、`$()`、`$$`、
+ * 反引号，外层解析即报 syntax error，提权通道起不来。
+ */
+private fun quoteForDoubleQuotedShell(cmd: String): String =
+    cmd.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+
+/**
  * Wireless debugging helper — migrated from Lin-Shizuku `AdbWirelessHelper`.
  *
  * Provides:
@@ -58,18 +70,20 @@ class AdbWirelessHelper {
      * 让 adbd 回到无线调试管理的随机端口；失败（未开过 TCP / 端口不可连 / 未配对）时静默，
      * 不影响任何状态。恢复后配对页端口检测将显示真实系统无线调试端口，不再残留 5555。
      */
+    /**
+     * 四-a：不再使用 GlobalScope（违反结构化并发）。本方法是失败静默的兜底恢复，
+     * 内部已 try/catch 吞掉所有异常；如需异步请由调用方提供并持有自己的协程作用域。
+     */
     fun revertTcpMode(ctx: Context, tcpPort: Int = 5555) {
-        kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) {
-            try {
-                val key = key(ctx)
-                AdbClient("127.0.0.1", tcpPort, key).use { client ->
-                    client.connect()
-                    client.command("usb:")
-                }
-                Log.d("AdbWirelessHelper", "已发送 usb: 恢复 adbd 到无线调试端口")
-            } catch (e: Throwable) {
-                Log.w("AdbWirelessHelper", "revertTcpMode 失败（忽略）: ${e.message}")
+        try {
+            val key = key(ctx)
+            AdbClient("127.0.0.1", tcpPort, key).use { client ->
+                client.connect()
+                client.command("usb:")
             }
+            Log.d("AdbWirelessHelper", "已发送 usb: 恢复 adbd 到无线调试端口")
+        } catch (e: Throwable) {
+            Log.w("AdbWirelessHelper", "revertTcpMode 失败（忽略）: ${e.message}")
         }
     }
 
@@ -267,7 +281,8 @@ class AdbWirelessHelper {
                                 }
                                 shellFirstLine(client, "su -c id -u 2>/dev/null")?.trim() == "0" -> {
                                     onOutput("检测到 su 可用，将以 Root 身份提权启动服务端\n")
-                                    cmd = "su -c \"${KILL_OLD_PID_PREFIX}${baseCmd}\""
+                                    // D9：内层引号/$()/$$/反引号先转义，避免外层双引号解析语法错误
+                                    cmd = "su -c \"${quoteForDoubleQuotedShell(KILL_OLD_PID_PREFIX + baseCmd)}\""
                                 }
                                 else -> {
                                     onOutput("未检测到 su（无线调试为普通 Shell 身份），将以 Shell 身份启动服务端\n")
@@ -437,7 +452,10 @@ class AdbWirelessHelper {
         }
 
         // 3. 配置的固定 TCP 端口（历史 tcpip 通道；未切过时该端口无监听，tryConnect 自会失败）
-        val fixedPort = moe.shizuku.privileged.api.core.Prefs.tcpPort
+        // D18：Prefs 未初始化（direct boot / 存储不可用）时 sp 为 lateinit，直接读会抛异常，
+        // 这里先判 isReady，否则兜底回 5555。
+        val fixedPort = if (moe.shizuku.privileged.api.core.Prefs.isReady)
+            moe.shizuku.privileged.api.core.Prefs.tcpPort else 5555
         if (fixedPort in 1..65535 && fixedPort != systemPort && fixedPort != savedPort) {
             if (tryConnect(host, fixedPort, key)) return@withContext fixedPort
         }

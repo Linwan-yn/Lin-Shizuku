@@ -6,6 +6,9 @@ import android.content.SharedPreferences
 /** 终端历史条目：命令 + 可选备注名（备注为空时只显示命令）。 */
 data class TerminalHistoryEntry(val cmd: String, val note: String = "")
 
+/** 电量曲线采样点：epoch=采样时间戳，percent=当时电量百分比。 */
+data class BatterySample(val epoch: Long, val percent: Float)
+
 object Prefs {
     private const val FILE = "lin_shizuku_prefs"
     private lateinit var sp: SharedPreferences
@@ -271,4 +274,42 @@ object Prefs {
         ).apply()
 
     private const val MAX_TERMINAL_HISTORY = 50
+
+    /** 终端快捷命令（手动收藏）：持久化、最新在前、按命令去重、上限 100；区别于自动记录的历史。 */
+    var terminalFavorites: List<TerminalHistoryEntry>
+        get() {
+            val raw = sp.getString("terminal_favorites", "[]") ?: "[]"
+            val gson = com.google.gson.Gson()
+            return try {
+                val entries = gson.fromJson(raw, Array<TerminalHistoryEntry>::class.java)
+                if (entries != null) entries.filter { !it.cmd.isNullOrBlank() }.toList() else emptyList()
+            } catch (_: Throwable) { emptyList() }
+        }
+        set(v) = sp.edit().putString(
+            "terminal_favorites",
+            com.google.gson.Gson().toJson(v.take(MAX_TERMINAL_FAVORITES))
+        ).apply()
+
+    private const val MAX_TERMINAL_FAVORITES = 100
+
+    /** 电量曲线采样点：持久化到磁盘，切走页面 / 重进应用不丢失；仅保留近 24h、上限 200 点。 */
+    var batterySamples: List<BatterySample>
+        get() {
+            val raw = sp.getString("battery_samples", "[]") ?: "[]"
+            val gson = com.google.gson.Gson()
+            val cutoff = System.currentTimeMillis() - BATTERY_SAMPLE_TTL_MS
+            return try {
+                val entries = gson.fromJson(raw, Array<BatterySample>::class.java)
+                entries?.filter { it.epoch >= cutoff && it.percent in 0f..100f }
+                    ?.sortedBy { it.epoch }
+                    ?: emptyList()
+            } catch (_: Throwable) { emptyList() }
+        }
+        set(v) = sp.edit().putString(
+            "battery_samples",
+            com.google.gson.Gson().toJson(v.takeLast(MAX_BATTERY_SAMPLES))
+        ).apply()
+
+    private const val MAX_BATTERY_SAMPLES = 200
+    private const val BATTERY_SAMPLE_TTL_MS = 24L * 60 * 60 * 1000
 }

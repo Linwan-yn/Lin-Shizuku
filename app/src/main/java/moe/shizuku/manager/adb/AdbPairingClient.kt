@@ -36,8 +36,9 @@ private class PeerInfo(
     }
 
     enum class Type(val value: Byte) {
+        // AOSP: kRsaPubKey=0, kDeviceGuid=1（此前 GUID 误写 0，与公钥类型撞值）
         ADB_RSA_PUB_KEY(0.toByte()),
-        ADB_DEVICE_GUID(0.toByte()),
+        ADB_DEVICE_GUID(1.toByte()),
     }
 
     fun writeTo(buffer: ByteBuffer) {
@@ -180,6 +181,11 @@ class AdbPairingClient(private val host: String, private val port: Int, private 
     private var state: State = State.Ready
 
     fun start(): Boolean {
+        // 二-4：native 库缺失/ABI 不匹配时，companion init 的 loadLibrary 或首个
+        // external 调用会抛 UnsatisfiedLinkError，由 PairingOutcome 归类为
+        // NativeLibraryMissing（提示本地库缺失/架构不匹配），不再被 catch(Throwable)
+        // 收成笼统 Unknown。available() 为库内可用性探测入口，保留定义；是否注册
+        // 以预编译 libadb.so 为准，此处不主动调用，避免未注册符号抛链接错误误报。
         setupTlsConnection()
 
         state = State.ExchangingMsgs
@@ -223,13 +229,19 @@ class AdbPairingClient(private val host: String, private val port: Int, private 
         outputStream = DataOutputStream(sslSocket.outputStream)
 
         val pairCodeBytes = pairCode.toByteArray()
-        val keyMaterial = org.conscrypt.Conscrypt.exportKeyingMaterial(sslSocket, kExportedKeyLabel, null, kExportedKeySize)
+        val keyMaterial = try {
+            org.conscrypt.Conscrypt.exportKeyingMaterial(sslSocket, kExportedKeyLabel, null, kExportedKeySize)
+        } catch (e: Throwable) {
+            // keying material 导出异常（Conscrypt 版本/SSL 会话问题）属加密链路故障，
+            // 不是配对码错误，单独归类，避免上层误报「配对码错误」
+            throw AdbPairingCryptoException("导出握手密钥材料失败", e)
+        }
         val passwordBytes = ByteArray(pairCode.length + keyMaterial.size)
         pairCodeBytes.copyInto(passwordBytes)
         keyMaterial.copyInto(passwordBytes, pairCodeBytes.size)
 
         val pairingContext = PairingContext.create(passwordBytes)
-        checkNotNull(pairingContext) { "Unable to create PairingContext." }
+            ?: throw AdbPairingCryptoException("配对 native 上下文创建失败（密钥材料/库版本异常）")
         this.pairingContext = pairingContext
     }
 
@@ -285,7 +297,10 @@ class AdbPairingClient(private val host: String, private val port: Int, private 
         val theirMessage = ByteArray(theirHeader.payload)
         inputStream.readFully(theirMessage)
 
-        val decrypted = pairingContext.decrypt(theirMessage) ?: throw AdbInvalidPairingCodeException()
+        // 二-3：解密为 null 不一定是配对码错误——keying material 不一致、Conscrypt 版本、
+        // native 错误都会返回 null。拆为加密故障（CryptoFailure），不再一律误报「配对码错误」
+        val decrypted = pairingContext.decrypt(theirMessage)
+            ?: throw AdbPairingCryptoException("配对报文解密失败：密钥协商异常（非单纯配对码错误）")
         if (decrypted.size != kMaxPeerInfoSize) {
             Log.e(TAG, "Got size=${decrypted.size} PeerInfo.size=$kMaxPeerInfoSize")
             return false

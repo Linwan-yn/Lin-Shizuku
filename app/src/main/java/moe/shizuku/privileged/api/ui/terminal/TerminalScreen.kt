@@ -4,6 +4,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,16 +22,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -47,6 +53,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +63,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,14 +81,22 @@ import moe.shizuku.privileged.api.ui.widget.GlassPanel
 fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
     // 内容与执行状态提升到进程级全局缓冲：切换页面不清空，完全退出/手动清空才清空
     val lines = TerminalBuffer.lines
+    // 上屏仅渲染尾部最近 N 行：超长输出不再整屏全量组合，避免渲染卡顿；全量内容仍留在缓冲供复制/日志
+    val visibleLines = lines.takeLast(MAX_SCREEN_LINES)
     var input by remember { mutableStateOf("") }
     val ctx = LocalContext.current
     // 命令历史：持久化到 Prefs，最新在前；点按回填输入框，可单条删除、加备注、存为脚本
     var history by remember { mutableStateOf(Prefs.terminalHistory) }
+    // 快捷命令：手动收藏的常用命令，与自动记录的历史分开持久化
+    var favorites by remember { mutableStateOf(Prefs.terminalFavorites) }
+    // 搜索关键字：同时过滤快捷命令与历史
+    var query by remember { mutableStateOf("") }
     val running = TerminalBuffer.running
     val lastResult = TerminalBuffer.lastResult
     // 输出日志区内部滚动状态（普通 Column + verticalScroll，避免与外层整页 LazyColumn 嵌套同方向滚动）
     val outputScroll = rememberScrollState()
+    // 长命令/长日志行关闭换行后，可横向左右滑动查看完整内容
+    val outputHScroll = rememberScrollState()
     // 68 轮：执行身份（跟随服务 / Shell(com.android.shell) / Root），与全局设置联动，终端快捷切换
     var identity by remember { mutableStateOf(Prefs.execIdentity) }
     // 服务端实际 uid（0=root、2000=shell、其它=普通 app uid），进入终端页读取一次
@@ -90,6 +106,16 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
     // 备注编辑弹窗：当前正在编辑的历史条目 + 备注输入
     var noteEdit by remember { mutableStateOf<TerminalHistoryEntry?>(null) }
     var noteText by remember { mutableStateOf("") }
+
+    // 新建/编辑快捷命令弹窗：favEdit 为 null 表示新建，否则编辑已有条目
+    var favEdit by remember { mutableStateOf<TerminalHistoryEntry?>(null) }
+    var favCmd by remember { mutableStateOf("") }
+    var favNote by remember { mutableStateOf("") }
+    // 弹窗显隐独立于 favEdit：新建时 favEdit 为 null，不能用它控制弹窗是否弹出
+    var showFavDialog by remember { mutableStateOf(false) }
+
+    // 终端执行日志面板：与主命令视图切换；只列本页手敲命令落盘的 exec_terminal_*.log
+    var showTermLogs by remember { mutableStateOf(false) }
 
     // 点击身份标签循环切换：AUTO → SHELL → ROOT → AUTO
     fun cycleIdentity() {
@@ -169,13 +195,14 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                     timeoutMs = 300_000
                 )
                 val elapsedMs = System.currentTimeMillis() - start
+                // 结果行只保留状态/退出码短句；耗时统一由结果状态条（前台）与任务卡片状态行（后台）展示，避免一处算两份
                 if (!ok.finished) {
-                    val msg = "命令执行超时（5 分钟无新输出）· 耗时 $elapsedMs 毫秒"
+                    val msg = "命令执行超时（5 分钟无新输出）"
                     if (!task.detached) TerminalBuffer.appendLine(msg, isError = true)
                     CommandTaskRegistry.append(task, msg, true)
                 }
                 if (ok.exitCode != null) {
-                    val msg = "退出码 ${ok.exitCode} · 耗时 $elapsedMs 毫秒"
+                    val msg = "退出码 ${ok.exitCode}"
                     if (!task.detached) TerminalBuffer.appendLine(msg, isError = ok.exitCode != 0)
                     CommandTaskRegistry.append(task, msg, ok.exitCode != 0)
                 }
@@ -189,7 +216,7 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                 CommandTaskRegistry.finish(task, state, ok.exitCode)
             } catch (_: Throwable) {
                 val elapsedMs = System.currentTimeMillis() - start
-                val msg = "命令执行失败 · 耗时 $elapsedMs 毫秒"
+                val msg = "命令执行失败"
                 if (!task.detached) TerminalBuffer.appendLine(msg, isError = true)
                 CommandTaskRegistry.append(task, msg, true)
                 TerminalBuffer.lastResult = ExecResult(TaskState.FAILED, null, elapsedMs, cmd)
@@ -240,6 +267,55 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
         Prefs.terminalHistory = emptyList()
     }
 
+    /** 收藏快捷命令：按命令去重、最新在前、上限 100，持久化到 Prefs。 */
+    fun addFavorite(cmd: String, note: String) {
+        val cleaned = cmd.trim()
+        if (cleaned.isEmpty()) return
+        val next = (listOf(TerminalHistoryEntry(cleaned, note.trim())) + favorites.filter { it.cmd != cleaned }).take(100)
+        favorites = next
+        Prefs.terminalFavorites = next
+    }
+
+    fun removeFavorite(entry: TerminalHistoryEntry) {
+        val next = favorites.filter { it.cmd != entry.cmd }
+        favorites = next
+        Prefs.terminalFavorites = next
+    }
+
+    fun updateFavNote(cmd: String, note: String) {
+        val next = favorites.map { if (it.cmd == cmd) it.copy(note = note) else it }
+        favorites = next
+        Prefs.terminalFavorites = next
+    }
+
+    /** 搜索过滤：命令或备注命中关键字（忽略大小写）。 */
+    fun matchQuery(entry: TerminalHistoryEntry): Boolean {
+        val q = query.trim()
+        return q.isEmpty() || entry.cmd.contains(q, true) || entry.note.contains(q, true)
+    }
+
+    /** 直接执行一条命令：记入历史，运行中则排队，否则立即调度。 */
+    fun runCmd(cmd: String) {
+        val cleaned = cmd.trim()
+        if (cleaned.isBlank()) return
+        pushHistory(cleaned)
+        if (running) {
+            // 串行排队：上一条执行完后自动执行队首
+            TerminalBuffer.pendingQueue.addLast(cleaned to identity)
+            TerminalBuffer.appendLine("(已排队：上一条执行完后自动执行)", isError = false)
+            return
+        }
+        launchExec(cleaned, identity)
+    }
+
+    /** 打开新建/编辑快捷命令弹窗；preCmd 预填命令（来自输入框或空）。 */
+    fun openFavoriteDialog(edit: TerminalHistoryEntry?, preCmd: String) {
+        favEdit = edit
+        favCmd = edit?.cmd ?: preCmd
+        favNote = edit?.note ?: ""
+        showFavDialog = true
+    }
+
     /** 一键复制终端全部输出。 */
     fun copyOutput() {
         val text = lines.joinToString("\n") { it.text }
@@ -255,17 +331,13 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
     fun sendInput() {
         val cmd = input
         if (cmd.isBlank()) return
-        pushHistory(cmd)
         input = ""
-        if (running) {
-            // 串行排队：上一条执行完后自动执行队首
-            TerminalBuffer.pendingQueue.addLast(cmd to identity)
-            TerminalBuffer.appendLine("(已排队：上一条执行完后自动执行)", isError = false)
-            return
-        }
-        launchExec(cmd, identity)
+        runCmd(cmd)
     }
 
+    if (showTermLogs) {
+        TerminalLogPanel(onBack = { showTermLogs = false })
+    } else {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -274,7 +346,7 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
             .imePadding()
             .padding(horizontal = 16.dp),
         // 底部预留悬浮液态底栏高度（本体 68dp + 间隙），避免最后几条历史被遮挡；系统导航栏 inset 已由 navigationBarsPadding 处理
-        contentPadding = PaddingValues(bottom = 72.dp),
+        contentPadding = PaddingValues(bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // 顶栏玻璃条：标题 + 身份 / 复制 / 清空
@@ -296,6 +368,17 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Spacer(modifier = Modifier.weight(1f))
+                        IconButton(
+                            onClick = { showTermLogs = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Description,
+                                contentDescription = "终端日志",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         OutlinedButton(
                             onClick = { cycleIdentity() },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -383,6 +466,20 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                         Text("停止", color = MaterialTheme.colorScheme.error)
                     }
                 } else {
+                    OutlinedButton(
+                        onClick = { openFavoriteDialog(null, input) },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Favorite,
+                            contentDescription = "存为快捷命令",
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("保存", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = { sendInput() },
                         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
@@ -422,22 +519,24 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
-                        Column(
+                        Box(
                             modifier = Modifier
                                 .heightIn(min = 80.dp, max = 260.dp)
                                 .fillMaxWidth()
-                                .verticalScroll(outputScroll),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                .verticalScroll(outputScroll)
                         ) {
-                            lines.forEach { line ->
-                                Text(
-                                    text = line.text,
-                                    color = if (line.isError) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f),
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = 16.sp
-                                )
+                            Column(modifier = Modifier.horizontalScroll(outputHScroll)) {
+                                visibleLines.forEach { line ->
+                                    Text(
+                                        text = line.text,
+                                        color = if (line.isError) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f),
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        lineHeight = 16.sp,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }
@@ -445,8 +544,93 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
             }
         }
 
-        // 历史指令分区
-        if (history.isNotEmpty()) {
+        // 搜索框：同时过滤快捷命令与历史
+        item {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("搜索命令") },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        Icons.Filled.Search,
+                        contentDescription = "搜索",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                    )
+                },
+                textStyle = LocalTextStyle.current.copy(
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onBackground
+                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                shape = RoundedCornerShape(14.dp)
+            )
+        }
+
+        // 快捷命令分区：手动收藏的常用命令，可一键运行 / 回填 / 改备注 / 删除
+        val favShown = favorites.filter { matchQuery(it) }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Favorite,
+                    null,
+                    modifier = Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    "快捷命令",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+                )
+                if (favorites.isNotEmpty()) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        "${favorites.size}",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        if (favShown.isEmpty()) {
+            item {
+                GlassPanel(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 16.dp)) {
+                        Text(
+                            if (query.isBlank()) "还没有快捷命令" else "未找到匹配的快捷命令",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+                        )
+                        if (query.isBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "在输入命令后点「保存」即可加入快捷命令",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            items(favShown, key = { "fav-${it.cmd}" }) { entry ->
+                FavoriteRow(
+                    entry = entry,
+                    onRun = { runCmd(entry.cmd) },
+                    onFill = { input = entry.cmd },
+                    onEdit = { openFavoriteDialog(entry, entry.cmd) },
+                    onDelete = { removeFavorite(entry) }
+                )
+            }
+        }
+
+        // 历史指令分区（按搜索关键字过滤）
+        val histShown = history.filter { matchQuery(it) }
+        if (histShown.isNotEmpty()) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -468,7 +652,7 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                     }
                 }
             }
-            items(history, key = { "hist-${it.cmd}" }) { entry ->
+            items(histShown, key = { "hist-${it.cmd}" }) { entry ->
                 HistoryRow(
                     entry = entry,
                     onFill = { input = entry.cmd },
@@ -481,6 +665,7 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
                 )
             }
         }
+    }
     }
 
     // 备注编辑弹窗
@@ -505,6 +690,51 @@ fun TerminalScreen(onSaveAsScript: (String) -> Unit = {}) {
             },
             dismissButton = {
                 TextButton(onClick = { noteEdit = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 新建/编辑快捷命令弹窗：显隐由 showFavDialog 控制，favEdit 仅区分新建/编辑
+    if (showFavDialog) {
+        AlertDialog(
+            onDismissRequest = { showFavDialog = false },
+            title = { Text(if (favEdit?.cmd.isNullOrBlank()) "新建快捷命令" else "编辑快捷命令") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = favCmd,
+                        onValueChange = { favCmd = it },
+                        placeholder = { Text("Shell 命令") },
+                        singleLine = false,
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = favNote,
+                        onValueChange = { favNote = it },
+                        placeholder = { Text("备注名（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (favCmd.isNotBlank()) {
+                        if (favEdit == null) {
+                            addFavorite(favCmd, favNote)
+                        } else {
+                            removeFavorite(favEdit!!)
+                            addFavorite(favCmd, favNote)
+                        }
+                    }
+                    showFavDialog = false
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFavDialog = false }) { Text("取消") }
             }
         )
     }
@@ -611,3 +841,260 @@ private fun HistoryRow(
         }
     }
 }
+
+/** 快捷命令行：点按回填，右侧一键运行 / 编辑 / 删除。 */
+@Composable
+private fun FavoriteRow(
+    entry: TerminalHistoryEntry,
+    onRun: () -> Unit,
+    onFill: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    GlassPanel(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Column(Modifier.weight(1f).clickable { onFill() }) {
+                if (entry.note.isNotBlank()) {
+                    Text(
+                        entry.note,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        entry.cmd,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                    )
+                } else {
+                    Text(
+                        entry.cmd,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+            }
+            IconButton(onClick = onRun, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Filled.PlayArrow, "运行",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+            IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Filled.Edit, "编辑",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f)
+                )
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Filled.Delete, "删除",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f)
+                )
+            }
+        }
+    }
+}
+
+/** 终端输出区上屏渲染的最大行数（尾部保留）；全量内容仍在缓冲中，供复制/日志导出。 */
+private const val MAX_SCREEN_LINES = 500
+
+/**
+ * 终端执行日志面板：只记录本页手敲命令落盘的 `exec_terminal_*.log`，与模块/脚本日志隔离。
+ * 支持查看全文、复制、单条删除、全部清空；返回回到命令主视图。
+ */
+@Composable
+private fun TerminalLogPanel(onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    var logs by remember { mutableStateOf<List<ModuleLogs.LogMeta>>(emptyList()) }
+    var viewMeta by remember { mutableStateOf<ModuleLogs.LogMeta?>(null) }
+    var viewContent by remember { mutableStateOf("") }
+    var refreshKey by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(refreshKey) {
+        logs = ModuleLogs.list(ctx).filter { it.name.startsWith("exec_terminal_") }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack, "返回",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
+            }
+            Text(
+                "终端日志",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Spacer(Modifier.weight(1f))
+            if (logs.isNotEmpty()) {
+                TextButton(onClick = {
+                    logs.forEach { ModuleLogs.delete(ctx, it.name) }
+                    refreshKey++
+                    android.widget.Toast.makeText(ctx, "终端日志已清空", android.widget.Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Filled.DeleteSweep, "清空", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.size(4.dp))
+                    Text("全部清空", fontSize = 13.sp)
+                }
+            }
+        }
+
+        if (logs.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        Icons.Filled.Description, null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.size(52.dp)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "暂无终端日志",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "在终端执行命令后，输出与结果会自动记录在此",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                    )
+                }
+            }
+        } else {
+            Text(
+                "共 ${logs.size} 份执行记录",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 96.dp)
+            ) {
+                items(logs, key = { it.name }) { meta ->
+                    GlassPanel(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        viewContent = ModuleLogs.read(ctx, meta.name)
+                                        viewMeta = meta
+                                    }
+                            ) {
+                                Text(
+                                    meta.name,
+                                    fontSize = 13.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "${termLogTime(meta.time)} · ${termLogSize(meta.size)}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                )
+                            }
+                            IconButton(onClick = {
+                                ModuleLogs.delete(ctx, meta.name)
+                                refreshKey++
+                            }, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Filled.DeleteSweep, "删除",
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    viewMeta?.let { meta ->
+        AlertDialog(
+            onDismissRequest = { viewMeta = null },
+            title = {
+                Text(
+                    meta.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(Modifier.height(420.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            viewContent.ifBlank { "(空日志)" },
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText(meta.name, viewContent))
+                    android.widget.Toast.makeText(ctx, "日志已复制", android.widget.Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(4.dp))
+                    Text("复制")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewMeta = null }) { Text("关闭") }
+            }
+        )
+    }
+}
+
+private fun termLogTime(ms: Long): String =
+    java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(ms))
+
+private fun termLogSize(bytes: Long): String = when {
+    bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024.0)
+    bytes >= 1024 -> "%.1f KB".format(bytes / 1024.0)
+    else -> "$bytes B"
+}
+

@@ -10,12 +10,24 @@ echo "开始启动 Lin-Shizuku 服务..."
 echo "检查现有服务"
 
 APK="%%%APK_PATH%%%"
-# APK 路径必须真实存在（覆盖安装/路径变化后 App 会重写脚本；终端拿到旧副本时直接报错）
+# 覆盖安装后 /data/app 下的随机目录名会变，内置路径可能已失效。
+# 先校验内置路径；失效则在脚本运行时动态解析当前安装包 base.apk，
+# 这样即便 App 端脚本刷新未成功、拿到的是旧副本，脚本自身也能自愈拉起。
 if [ ! -f "$APK" ]; then
-  echo "启动失败：APK 不存在（$APK）"
-  echo "请重新打开 Lin-Shizuku 应用刷新启动脚本后再试"
+  echo "内置 APK 路径已失效（$APK），尝试动态解析当前安装包..."
+  RESOLVED=$(pm path moe.shizuku.privileged.api 2>/dev/null | grep '/base.apk$' | head -1 | cut -d: -f2)
+  if [ -n "$RESOLVED" ] && [ -f "$RESOLVED" ]; then APK="$RESOLVED"; fi
+fi
+if [ ! -f "$APK" ]; then
+  RESOLVED=$(find /data/app -maxdepth 4 -name base.apk -path '*moe.shizuku.privileged.api*' 2>/dev/null | head -1)
+  if [ -n "$RESOLVED" ] && [ -f "$RESOLVED" ]; then APK="$RESOLVED"; fi
+fi
+if [ ! -f "$APK" ]; then
+  echo "启动失败：未找到本应用 base.apk（内置路径: $APK）"
+  echo "请重新打开 Lin-Shizuku 应用后再试；若仍失败，重启手机后重新激活服务"
   exit 1
 fi
+echo "APK 路径: $APK"
 
 # 记录旧的 Lin_server / Stellar_server（含历史 daemon）进程，先不杀。
 # pgrep -x 按 comm 精确匹配，避免把执行脚本的 sh 包装进程自身误判进去。
@@ -29,7 +41,8 @@ chmod 0777 /data/local/tmp/Lin-Shizuku /data/local/tmp/Lin-Shizuku/Lin 2>/dev/nu
 
 echo "启动新服务进程（先启后停）..."
 export CLASSPATH="$APK"
-setsid nohup app_process /system/bin --nice-name=Lin_server lin.server.LinService >/data/local/tmp/Lin-Shizuku/Lin/log/Lin_server_launch.log 2>&1 &
+# 显式 -Djava.class.path 与内嵌 fallbackCommand 对齐；CLASSPATH 环境变量仅作兼容保留。
+setsid nohup app_process -Djava.class.path="$APK" /system/bin --nice-name=Lin_server lin.server.LinService >/data/local/tmp/Lin-Shizuku/Lin/log/Lin_server_launch.log 2>&1 &
 
 # 最多等 12 秒让新进程出现（app_process 起 JVM 较慢）；候选里剔除旧 PID，再用 kill -0 校验真实存活。
 NEW_PID=""

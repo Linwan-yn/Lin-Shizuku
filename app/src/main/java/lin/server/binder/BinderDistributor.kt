@@ -106,7 +106,7 @@ object BinderDistributor {
         binderContainer: Parcelable,
         logPrefix: String,
         retry: Boolean,
-        onRetry: (() -> Unit)?
+        onRetry: (() -> Boolean)?
     ): Boolean {
         if (packageName == null) return false
 
@@ -138,7 +138,7 @@ object BinderDistributor {
                 if (retry && onRetry != null) {
                     LOGGER.w("准备重试向用户 %d 的 %s 发送 %sBinder", userId, packageName, logPrefix)
                     Thread.sleep(300)
-                    onRetry()
+                    return onRetry.invoke()
                 }
                 return false
             }
@@ -156,7 +156,7 @@ object BinderDistributor {
             if (retry && onRetry != null) {
                 LOGGER.w("准备重试向用户 %d 的应用 %s 发送 %sBinder", userId, packageName, logPrefix)
                 Thread.sleep(300)
-                onRetry()
+                return onRetry.invoke()
             }
             return false
         } catch (tr: Throwable) {

@@ -94,8 +94,7 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
         ).build(signer)
         this.certificate = CertificateFactory.getInstance("X.509")
                 .generateCertificate(ByteArrayInputStream(x509Certificate.encoded)) as X509Certificate
-
-        Log.d(TAG, privateKey.toString())
+        // 安全：私钥绝不写入 logcat（旧实现 Log.d(TAG, privateKey.toString()) 会把 RSA 私钥材料落盘日志）。
     }
 
     val adbPublicKey: ByteArray by unsafeLazy {

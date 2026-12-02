@@ -19,16 +19,28 @@ object ServerBootstrap {
         Logger.appendToLaunchLog("=== LinServer 启动 ===")
         Logger.appendToLaunchLog("PID=${android.os.Process.myPid()}, UID=${android.os.Process.myUid()}")
         Logger.appendToLaunchLog("Java: ${System.getProperty("java.version")}")
-        DdmHandleAppName.setAppName("Lin_server", 0)
-        // v4（MT 授权超时修复）：服务端启动时清理历史残留的服务端进程。
-        // 覆盖升级后旧服务端进程（旧协议/旧版本，如 1.0.8 的 Stellar_server）不随
-        // APK 覆盖而退出的场景——旧进程会继续拉起授权弹窗但收不到管理器回传的
-        // 授权确认（intercept 105 空实现 / 协议错配），导致第三方应用授权超时。
-        // 只保留当前进程（由 start.sh / 无线调试新拉起的新实例）。
-        cleanupStaleServers()
-        Looper.prepareMainLooper()
-        LinService()
-        Looper.loop()
+        try {
+            Logger.appendToLaunchLog("阶段: setAppName")
+            DdmHandleAppName.setAppName("Lin_server", 0)
+            // v4（MT 授权超时修复）：服务端启动时清理历史残留的服务端进程。
+            // 覆盖升级后旧服务端进程（旧协议/旧版本，如 1.0.8 的 Stellar_server）不随
+            // APK 覆盖而退出的场景——旧进程会继续拉起授权弹窗但收不到管理器回传的
+            // 授权确认（intercept 105 空实现 / 协议错配），导致第三方应用授权超时。
+            // 只保留当前进程（由 start.sh / 无线调试新拉起的新实例）。
+            Logger.appendToLaunchLog("阶段: cleanupStaleServers")
+            cleanupStaleServers()
+            Logger.appendToLaunchLog("阶段: prepareMainLooper")
+            Looper.prepareMainLooper()
+            Logger.appendToLaunchLog("阶段: 构造 LinService")
+            LinService()
+            Logger.appendToLaunchLog("阶段: Looper.loop")
+            Looper.loop()
+        } catch (t: Throwable) {
+            // 早死阶段（setAppName/cleanup/prepareMainLooper/构造）异常必须落 launch.log，
+            // 否则只在横幅后中断、无堆栈可定位。
+            Logger.appendToLaunchLog("bootstrap 异常退出: ${android.util.Log.getStackTraceString(t)}")
+            throw t
+        }
     }
 
     /** 清理除自身外的所有 Lin_server / Stellar_server 进程（shell/root 同 uid 可 kill）。 */

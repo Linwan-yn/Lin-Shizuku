@@ -74,7 +74,6 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import moe.shizuku.privileged.api.core.AppThemeState
 import moe.shizuku.privileged.api.core.Prefs
-import moe.shizuku.privileged.api.ui.apps.AppsScreen
 import moe.shizuku.privileged.api.ui.auth.AuthAppsScreen
 import moe.shizuku.privileged.api.ui.battery.BatteryScreen
 import moe.shizuku.privileged.api.ui.browser.BrowserActivity
@@ -183,8 +182,9 @@ class MainActivity : ComponentActivity() {
         runCatching {
             if (Prefs.strongKeepAlive) moe.shizuku.privileged.api.core.StrongKeepAliveService.start(this)
         }
-        // 统一诊断日志：固定写入应用专属目录 files/日志.log（Application 已初始化，此处重复设置兜底）
-        moe.shizuku.privileged.api.core.DiagnosticLog.setFallbackDir(getExternalFilesDir(null) ?: filesDir)
+        // 统一诊断日志：首选外部专属 files/日志.log，外部不可写回落内部 files/（Application 已初始化，此处重复设置兜底）
+        moe.shizuku.privileged.api.core.DiagnosticLog.setFallbackDir(runCatching { getExternalFilesDir(null) }.getOrNull())
+        moe.shizuku.privileged.api.core.DiagnosticLog.setInternalFallback(filesDir)
         // 生成/刷新启动脚本 /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh
         // （app_process 直连 + 中文输出；放开目录/脚本权限供 root/adb/普通终端执行；
         //  覆盖安装后 base.apk 路径变化需重写）
@@ -683,7 +683,7 @@ private fun MainScreen(
                 NavTarget.BATTERY -> BatteryScreen()
                 NavTarget.MODULES -> ModulesScreen(onEditScript = onEditScript)
                 NavTarget.TERMINAL -> TerminalScreen(onSaveAsScript = onSaveAsScript)
-                NavTarget.APPS -> AppsScreen()
+                NavTarget.APPS -> BatteryScreen()
                 NavTarget.SETTINGS -> SettingsScreen(
                     onOpenBattery = {
                         // 78 轮：统一走 SystemSettings.openBatteryOptimization（与配对页/弹窗行为一致）

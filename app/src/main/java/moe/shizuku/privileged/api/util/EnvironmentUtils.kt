@@ -27,6 +27,9 @@ object EnvironmentUtils {
                 port = get.invoke(null, "service.adb.wifi.tcp.port", -1) as Int
             }
             if (port <= 0) {
+                port = get.invoke(null, "persist.adb.wifi.tcp.port", -1) as Int
+            }
+            if (port <= 0) {
                 // 兜底：Settings.Global.adb_wifi_port（无线调试端口，应用读取无需权限）
                 port = try {
                     val app = Class.forName("android.app.ActivityThread")

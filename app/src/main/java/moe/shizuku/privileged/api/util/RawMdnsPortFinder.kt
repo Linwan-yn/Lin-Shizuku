@@ -3,6 +3,7 @@ package moe.shizuku.privileged.api.util
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Log
+import moe.shizuku.privileged.api.core.DiagnosticLog
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.InetAddress
@@ -34,7 +35,7 @@ import java.net.SocketTimeoutException
  */
 class RawMdnsPortFinder(
     private val context: Context,
-    private val onFound: (port: Int, isPairing: Boolean) -> Unit,
+    private val onFound: (host: String, port: Int, isPairing: Boolean, serviceName: String) -> Unit,
     private val onTimeout: (() -> Unit)? = null
 ) {
 
@@ -54,14 +55,18 @@ class RawMdnsPortFinder(
         running = true
         // v5.2：Android WiFi 组播过滤——不持锁收不到组播响应（Termux 的
         // python-zeroconf 能收是因为 Termux 应用持有锁/网络栈差异）
+        var lockOk = false
         runCatching {
             val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
             multicastLock = wifiManager.createMulticastLock("lin-mdns").apply {
                 setReferenceCounted(false)
                 acquire()
             }
+            lockOk = true
         }
+        DiagnosticLog.append("[mDNS诊断] Raw MulticastLock 获取=${lockOk}")
         thread = Thread(::runLoop, "raw-mdns-finder").apply { isDaemon = true; start() }
+        DiagnosticLog.append("[mDNS诊断] Raw 监听线程已启动")
     }
 
     private fun runLoop() {
@@ -82,6 +87,7 @@ class RawMdnsPortFinder(
                 java.net.NetworkInterface.getNetworkInterfaces()?.toList()
                     ?.filter { it.isUp && !it.isLoopback } ?: emptyList()
             }.getOrDefault(emptyList())
+            DiagnosticLog.append("[mDNS诊断] Raw 可加入组播接口数=${ifaces.size} ${ifaces.joinToString { it.name }}")
             if (ifaces.isEmpty()) {
                 socket.joinGroup(InetSocketAddress(group, MDNS_PORT), null)
             } else {
@@ -96,6 +102,7 @@ class RawMdnsPortFinder(
             val pairingQuery = buildPtrQuery("_adb-tls-pairing")
             val connectQuery = buildPtrQuery("_adb-tls-connect")
             var queryCount = 0
+            var rxCount = 0
             val buf = ByteArray(4096)
 
             // auto_pair.py 同款：持续查询直到 stop()，不设上限。
@@ -111,20 +118,29 @@ class RawMdnsPortFinder(
                     try {
                         val packet = DatagramPacket(buf, buf.size)
                         socket.receive(packet)
-                        val found = parseSrvPort(packet.data, packet.length)
-                        // v5.2：显式判空后智能转换（构建兼容）
-                        if (found != null && found.first in 1..65535) {
-                            if (found.second) {
+                        val foundList = parseSrvPort(packet.data, packet.length)
+                        rxCount++
+                        if (rxCount <= 3) {
+                            DiagnosticLog.append("[mDNS诊断] Raw 收到报文 len=${packet.length} 命中SRV=${foundList.isNotEmpty()}")
+                        }
+                        // 四-b：同一报文可能同时含配对 + 连接 SRV，逐个回调，不漏后一个
+                        for (found in foundList) {
+                            val port = found.first
+                            val isPair = found.second
+                            val srvName = found.third
+                            // 组播报文发送方真实局域网 IP（本机 adbd 响应），回环时退 127.0.0.1
+                            val host = packet.address?.hostAddress ?: "127.0.0.1"
+                            if (isPair) {
                                 // 配对端口：端口变化才回调（弹窗重开端口轮换可再发现）
-                                if (found.first != lastPairPort) {
-                                    lastPairPort = found.first
+                                if (port != lastPairPort) {
+                                    lastPairPort = port
                                     pairingFound = true
-                                    Log.i(TAG, "MulticastSocket 发现配对端口 ${found.first}")
-                                    onFound(found.first, true)
+                                    Log.i(TAG, "MulticastSocket 发现配对端口 $host:$port ($srvName)")
+                                    onFound(host, port, true, srvName)
                                 }
                             } else {
-                                Log.i(TAG, "MulticastSocket 发现连接端口 ${found.first}")
-                                onFound(found.first, false)
+                                Log.i(TAG, "MulticastSocket 发现连接端口 $host:$port ($srvName)")
+                                onFound(host, port, false, srvName)
                             }
                         }
                     } catch (_: SocketTimeoutException) {
@@ -134,6 +150,7 @@ class RawMdnsPortFinder(
                 Thread.sleep(QUERY_INTERVAL_MILLIS.toLong())
             }
         } catch (e: Exception) {
+            DiagnosticLog.append("[mDNS诊断] Raw 监听异常: ${e.javaClass.simpleName}: ${e.message}")
             Log.e(TAG, "MulticastSocket 监听异常", e)
         } finally {
             runCatching { socket?.leaveGroup(InetAddress.getByName(MDNS_GROUP)) }
@@ -188,38 +205,48 @@ class RawMdnsPortFinder(
      * 解析 DNS-SD 响应：找 SRV(Type=33) 记录，返回 (端口, 是否配对服务)。
      * 记录名含 _adb-tls-pairing → 配对；含 _adb-tls-connect → 连接。
      */
-    private fun parseSrvPort(data: ByteArray, length: Int): Pair<Int, Boolean>? {
-        if (length < 12) return null
+    private fun u16(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+
+    private fun parseSrvPort(data: ByteArray, length: Int): List<Triple<Int, Boolean, String>> {
+        if (length < 12) return emptyList()
         var pos = 12
-        val qd = ((data[4].toInt() and 0xFF) shl 8) or (data[5].toInt() and 0xFF)
-        val an = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
-        if (an == 0) return null
+        val qd = u16(data, 4)
+        // D12：DNS-SD 典型响应 PTR 在 Answer，SRV/TXT/A 在 Additional(AR)；
+        // 旧实现只遍历 ANCOUNT，AR 里的 SRV 永远读不到（收到报文但命中 SRV=false）。
+        // 这里按 AN + NS + AR 全段遍历。
+        val answers = u16(data, 6) + u16(data, 8) + u16(data, 10)
+        if (answers == 0) return emptyList()
         // 跳过 question 区
         repeat(qd.coerceAtMost(4)) {
-            pos = skipName(data, pos) ?: return null
+            pos = skipName(data, pos) ?: return emptyList()
             pos += 4 // QTYPE + QCLASS
         }
-        // 遍历 answer
-        repeat(an.coerceAtMost(64)) {
-            val nameInfo = readName(data, pos) ?: return null
+        // 四-b：遍历收集全部命中的 SRV。配对/连接服务可能合并到同一个响应报文，
+        // 命中第一个就 return 会漏掉后一个；这里不提前返回，全部收集后逐个回调。
+        val results = mutableListOf<Triple<Int, Boolean, String>>()
+        repeat(answers.coerceAtMost(96)) {
+            val nameInfo = readName(data, pos) ?: return results
             pos = nameInfo.first
-            if (pos + 10 > length) return null
+            if (pos + 10 > length) return results
             val type = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF); pos += 2
             pos += 2 // class
             pos += 4 // ttl
             val rdlen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF); pos += 2
-            if (pos + rdlen > length) return null
+            if (pos + rdlen > length) return results
             val name = nameInfo.second
             if (type == 33 && rdlen >= 6 &&
                 (name.contains("_adb-tls-pairing") || name.contains("_adb-tls-connect"))
             ) {
                 // SRV RDATA: priority(2) weight(2) port(2) target
                 val port = ((data[pos + 4].toInt() and 0xFF) shl 8) or (data[pos + 5].toInt() and 0xFF)
-                if (port in 1..65535) return port to name.contains("_adb-tls-pairing")
+                if (port in 1..65535) {
+                    results.add(Triple(port, name.contains("_adb-tls-pairing"), name))
+                }
             }
             pos += rdlen
         }
-        return null
+        return results
     }
 
     /** 跳过（不展开）一个压缩名，返回结束位置（含指针/终止符）。 */

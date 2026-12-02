@@ -109,6 +109,11 @@ class LinService : ILinService.Stub() {
             LOGGER.i("注册包移除监听...")
             PackageMonitor.registerPackageRemovedReceiver(ai)
 
+            LOGGER.i("注册卸载残留清扫广播...")
+            PackageMonitor.registerPackageRemovedSweepReceiver {
+                configManager.sweepRemovedUids()
+            }
+
             LOGGER.i("注册 Binder...")
             register(this)
 
@@ -150,6 +155,8 @@ class LinService : ILinService.Stub() {
             }
         } catch (e: Throwable) {
             LOGGER.e(e, "Lin 服务初始化失败")
+            // 初始化阶段堆栈同时落 launch.log，避免 runtime.log 循环截断后丢失早死现场。
+            Logger.appendToLaunchLog("LinService 初始化失败: ${android.util.Log.getStackTraceString(e)}")
             exitProcess(1)
         }
     }
@@ -261,6 +268,8 @@ class LinService : ILinService.Stub() {
     }
 
     override fun getFlagForUid(uid: Int, permission: String): Int {
+        // 惰性清扫已卸载/已移除副本的残留授权条目（节流），避免双开关闭后持久表残留导致列表补出死条目。
+        configManager.sweepRemovedUidsThrottled()
         if (LinApiConstants.normalizePermissionKey(permission) == ShizukuApiConstants.PERMISSION_NAME) {
             val linFlag = configManager.getPermissionFlag(uid, ShizukuApiConstants.PERMISSION_NAME)
             return ShizukuApiConstants.linToShizukuFlag(linFlag)
@@ -272,13 +281,17 @@ class LinService : ILinService.Stub() {
 
     /** 已授权应用数：统计服务端授权表（configManager 权威）中任一权限为 GRANTED 的 uid 数。 */
     override fun getAuthorizedCount(): Int {
+        configManager.sweepRemovedUidsThrottled()
         val n = configManager.getAuthorizedUidCount()
         LOGGER.d("getAuthorizedCount：已授权应用数=%d（授权表 uid 数=%d）", n, configManager.packages.size)
         return n
     }
 
     override fun updateFlagForUid(uid: Int, permission: String, flag: Int) {
+        val caller = CallerContext.fromBinder()
         if (LinApiConstants.normalizePermissionKey(permission) == ShizukuApiConstants.PERMISSION_NAME) {
+            // 授权表写入仅管理器可调用：Shizuku 键内联分支与 Lin 键分支同样收口到 manager。
+            permissionEnforcer.enforceManager(caller, "updateFlagForUid")
             val linFlag = ShizukuApiConstants.shizukuToLinFlag(flag)
             configManager.updatePermission(uid, ShizukuApiConstants.PERMISSION_NAME, linFlag)
             // 同步刷新已挂客户端的内存权限位，避免旧记录缓存拒绝态
@@ -295,7 +308,6 @@ class LinService : ILinService.Stub() {
             return
         }
 
-        val caller = CallerContext.fromBinder()
         bridge.handleUpdateFlagForUid(caller, uid, permission, flag)
     }
 
@@ -452,7 +464,8 @@ class LinService : ILinService.Stub() {
                     callingPid,
                     application,
                     requestPackageName,
-                    apiVersion
+                    apiVersion,
+                    isManager
                 )
             }
             if (clientRecord == null) {
@@ -496,10 +509,23 @@ class LinService : ILinService.Stub() {
         )
         if (!isManager) {
             val cr = clientRecord ?: return
-            val permissionGranted =
-                cr.allowedMap[LinApiConstants.PERMISSION_LIN] ?: false
-            LOGGER.i("权限状态检查: uid=%d, pid=%d, package=%s, granted=%s, allowedMap=%s",
-                callingUid, callingPid, requestPackageName, permissionGranted,
+            // 放行口径与 checkSelfPermission 对齐：持久 GRANTED 直接放行；两键都 DENIED 不放行；
+            // 询问态看本次会话临时授权。lin / shizuku 两个权限位任一允许即放行，避免只落在
+            // 兼容位的授权在自有通道 attach 时被误判未授权。
+            val linFlag = configManager.getPermissionFlag(callingUid, LinApiConstants.PERMISSION_LIN)
+            val shizukuFlag = configManager.getPermissionFlag(callingUid, ShizukuApiConstants.PERMISSION_NAME)
+            val permissionGranted = when {
+                linFlag == ConfigManager.FLAG_GRANTED || shizukuFlag == ConfigManager.FLAG_GRANTED -> true
+                linFlag == ConfigManager.FLAG_DENIED && shizukuFlag == ConfigManager.FLAG_DENIED -> false
+                else -> cr.allowedMap[LinApiConstants.PERMISSION_LIN] == true ||
+                        cr.allowedMap[ShizukuApiConstants.PERMISSION_NAME] == true ||
+                        cr.onetimeMap[LinApiConstants.PERMISSION_LIN] == true ||
+                        cr.onetimeMap[ShizukuApiConstants.PERMISSION_NAME] == true
+            }
+            val shouldShowRationale =
+                linFlag == ConfigManager.FLAG_DENIED || shizukuFlag == ConfigManager.FLAG_DENIED
+            LOGGER.i("权限状态检查: uid=%d, pid=%d, package=%s, granted=%s, rationale=%s, allowedMap=%s",
+                callingUid, callingPid, requestPackageName, permissionGranted, shouldShowRationale,
                 cr.allowedMap.toString()
             )
             reply.putBoolean(
@@ -508,7 +534,7 @@ class LinService : ILinService.Stub() {
             )
             reply.putBoolean(
                 LinApiConstants.BIND_APPLICATION_SHOULD_SHOW_REQUEST_PERMISSION_RATIONALE,
-                false
+                shouldShowRationale
             )
         }
         try {
@@ -542,6 +568,10 @@ class LinService : ILinService.Stub() {
 
         if (code == ServerConstants.BINDER_TRANSACTION_getApplications) {
             data.enforceInterface(LinApiConstants.BINDER_DESCRIPTOR)
+            // 10001 仅管理器用于拉取可授权应用列表：非 manager/非自身调用拒绝，
+            // 避免普通客户端枚举全量已安装包（信息泄露面）。
+            val caller = CallerContext.fromBinder()
+            permissionEnforcer.enforceManager(caller, "getApplications")
             val userId = data.readInt()
             val result = ApplicationQueryHelper.getApplications(userId, configManager)
             reply?.let {

@@ -22,6 +22,12 @@ class PermissionEnforcer(
 
     fun isSelf(caller: CallerContext): Boolean = caller.uid == OsUtils.uid || caller.pid == Os.getpid()
 
+    /** 调用方描述：包名集合仅在被拒/告警路径触达懒解析，放行路径不产生 PackageManager 查询。 */
+    private fun describe(caller: CallerContext): String {
+        val pkgs = caller.packages.joinToString(",")
+        return "pid=${caller.pid}, uid=${caller.uid}, packages=[$pkgs]"
+    }
+
     fun hasPermission(
         caller: CallerContext,
         permission: String = LinApiConstants.PERMISSION_LIN
@@ -31,7 +37,10 @@ class PermissionEnforcer(
         val clientRecord = clientManager.findClient(caller.uid, caller.pid) ?: return false
 
         if (LinApiConstants.isRuntimePermission(permission)) {
-            return clientRecord.allowedMap[permission] == true
+            // 会话允许位 + 仅此一次单次标记，任一命中即放行；与 PermissionChecker /
+            // attach 握手放行口径保持一致，避免单次授权在本道前置闸被误拒。
+            return clientRecord.allowedMap[permission] == true ||
+                clientRecord.onetimeMap[permission] == true
         }
 
         // 90bp：非 runtime 权限走无锁只读缓存（getPermissionFlag），避免高频 Binder 调用阻塞配置锁
@@ -41,7 +50,7 @@ class PermissionEnforcer(
     fun enforceManager(caller: CallerContext, func: String) {
         if (isSelf(caller) || isManager(caller)) return
 
-        val msg = "Permission Denial: $func from pid=${caller.pid}, uid=${caller.uid} is not manager"
+        val msg = "Permission Denial: $func from ${describe(caller)} is not manager"
         LOGGER.w(msg)
         throw SecurityException(msg)
     }
@@ -55,13 +64,22 @@ class PermissionEnforcer(
 
         val clientRecord = clientManager.findClient(caller.uid, caller.pid)
         if (clientRecord == null) {
-            val msg = "Permission Denial: $func from pid=${caller.pid}, uid=${caller.uid} is not an attached client"
+            val msg = "Permission Denial: $func from ${describe(caller)} is not an attached client"
             LOGGER.w(msg)
             throw SecurityException(msg)
         }
 
-        if (clientRecord.allowedMap[permission] != true) {
-            val msg = "Permission Denial: $func from pid=${caller.pid}, uid=${caller.uid} requires permission $permission"
+        // 登记包名与当前 uid 实际包名集合交叉核验：不一致仅告警不阻断，
+        // 兼容多包名应用、重装换包名、客户端记录缓存边界等场景，避免误杀已授权应用。
+        if (caller.packages.isNotEmpty() && !caller.packages.contains(clientRecord.packageName)) {
+            LOGGER.w("客户端记录包名 %s 不在 uid %d 实际包名集合 %s 中（%s）",
+                clientRecord.packageName, caller.uid, caller.packages, func)
+        }
+
+        if (clientRecord.allowedMap[permission] != true &&
+            clientRecord.onetimeMap[permission] != true
+        ) {
+            val msg = "Permission Denial: $func from ${describe(caller)} requires permission $permission"
             LOGGER.w(msg)
             throw SecurityException(msg)
         }

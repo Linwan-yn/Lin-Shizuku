@@ -260,6 +260,17 @@
                 android:value="keep_alive_heartbeat" />
         </service>
 
+        <!-- 开机自启载体服务（#117）：广播仅拉起本服务即返回，长序列在服务协程内执行，避免广播 ANR；完成即自毁 -->
+        <service
+            android:name=".core.BootStarterService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="boot_auto_start" />
+        </service>
+
         <!-- 进程守护服务（A4/90n 实现）：独立 :guard 进程，双进程互守（服务端重启 + 主进程拉起） -->
         <service
             android:name=".core.GuardService"

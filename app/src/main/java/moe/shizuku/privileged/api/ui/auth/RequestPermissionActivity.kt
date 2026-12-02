@@ -65,6 +65,7 @@ class RequestPermissionActivity : ComponentActivity() {
     private var pid: Int = -1
     private var requestCode: Int = -1
     private var permission: String = "shizuku"
+    private var packageName: String? = null
     private var appInfo: ApplicationInfo? = null
     private var appLabel: String = "该应用"
 
@@ -101,17 +102,22 @@ class RequestPermissionActivity : ComponentActivity() {
         pid = intent.getIntExtra("pid", -1)
         requestCode = intent.getIntExtra("requestCode", -1)
         permission = intent.getStringExtra("permission") ?: "shizuku"
+        packageName = intent.getStringExtra("packageName")
         appInfo = if (android.os.Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra("applicationInfo", ApplicationInfo::class.java)
         } else {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra("applicationInfo")
         }
+        // 通知通道不带 applicationInfo：用包名回退解析（当前用户可见时取到标签/图标，
+        // 双开副本跨用户解析不到时仍退化为包名末段）。
+        if (appInfo == null && !packageName.isNullOrEmpty()) {
+            appInfo = runCatching { packageManager.getApplicationInfo(packageName!!, 0) }.getOrNull()
+        }
         appLabel = appInfo?.let { ai ->
-            try {
-                packageManager.getApplicationLabel(ai).toString()
-            } catch (_: Throwable) { ai.packageName }
-        } ?: "该应用"
+            runCatching { packageManager.getApplicationLabel(ai).toString() }
+                .getOrDefault(ai.packageName)
+        } ?: packageName?.substringAfterLast('.') ?: "该应用"
     }
 
     private fun renderDialog() {
@@ -121,9 +127,11 @@ class RequestPermissionActivity : ComponentActivity() {
                     try { packageManager.getApplicationIcon(it).toBitmap().asImageBitmap() } catch (_: Throwable) { null }
                 },
                 appLabel = appLabel,
+                authTarget = if (permission == "lin") "Lin-Shizuku" else "Shizuku",
                 onAlwaysAllow = { reply(true, onetime = false) },
                 onOnce = { reply(true, onetime = true) },
-                onDeny = { reply(false, onetime = false) }
+                onDeny = { reply(false, onetime = false) },
+                onCancel = { cancelRequest() }
             )
         }
     }
@@ -137,15 +145,25 @@ class RequestPermissionActivity : ComponentActivity() {
         ShizukuManager.dispatchPermissionResult(this, uid, pid, requestCode, allowed, onetime, permission)
         finish()
     }
+
+    /**
+     * 系统关闭弹窗（返回键 / 点弹窗外部 / 小窗划掉）：不属于用户主动选择拒绝，
+     * 不落拒绝记录、不向服务端回 DENIED，保持原有「询问」态，避免误把关闭当成拒绝。
+     */
+    private fun cancelRequest() {
+        finish()
+    }
 }
 
 @Composable
 private fun RequestPermissionDialog(
     icon: androidx.compose.ui.graphics.ImageBitmap?,
     appLabel: String,
+    authTarget: String,
     onAlwaysAllow: () -> Unit,
     onOnce: () -> Unit,
-    onDeny: () -> Unit
+    onDeny: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val bg = MaterialTheme.colorScheme.surface
@@ -153,7 +171,7 @@ private fun RequestPermissionDialog(
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
 
     Dialog(
-        onDismissRequest = { onDeny() },
+        onDismissRequest = { onCancel() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         // 自适应：横屏（宽>高）时按钮横排、弹窗更宽；竖屏时竖排，始终限制最大宽度
@@ -212,7 +230,7 @@ private fun RequestPermissionDialog(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "要允许 $appLabel 使用 shizuku 吗？",
+                        "要允许 $appLabel 使用 $authTarget 吗？",
                         fontSize = 14.sp,
                         textAlign = TextAlign.Center,
                         color = onSurfaceVariant,

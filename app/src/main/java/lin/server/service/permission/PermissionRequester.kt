@@ -126,6 +126,13 @@ class PermissionRequester(
                 if (LinApiConstants.isRuntimePermission(key)) {
                     record.allowedMap[key] = allowed
                 }
+                // 仅此一次：会话内放行并标记单次授权；持久层落 ASK，进程重建后新记录
+                // 不继承该标记，重新回到询问态。非单次授权清掉单次标记。
+                if (onetime) {
+                    record.onetimeMap[key] = allowed
+                } else {
+                    record.onetimeMap.remove(key)
+                }
                 if (record.pid == requestPid) {
                     record.dispatchRequestPermissionResult(
                         requestCode,

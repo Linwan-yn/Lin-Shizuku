@@ -35,6 +35,8 @@ class GuardService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
     @Volatile private var running = false
+    @Volatile private var wasLastRunning = false
+    @Volatile private var lastSuccessLogAt = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -46,6 +48,12 @@ class GuardService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // #119 理论隐患加固：系统粘性重建（START_STICKY）时复查开关；用户已关闭进程守护，
+        // 不得被系统重建残留为存活 :guard 进程。
+        if (!Prefs.processGuard) {
+            runCatching { stopSelf() }
+            return START_NOT_STICKY
+        }
         if (!running) {
             running = true
             Log.i(TAG, "GuardService started")
@@ -66,7 +74,8 @@ class GuardService : Service() {
 
     private suspend fun tick(failStreak: Int) {
         // 1. 服务端未运行 → 重启（带冷却）
-        if (!ShizukuManager.isRunningCompat()) {
+        val running = ShizukuManager.isRunningCompat()
+        if (!running) {
             val now = System.currentTimeMillis()
             if (now - lastRestartAt >= RESTART_COOLDOWN_MS) {
                 lastRestartAt = now
@@ -77,7 +86,17 @@ class GuardService : Service() {
             } else {
                 Log.d(TAG, "服务端未运行，但处于 30s 恢复冷却期，跳过")
             }
+        } else {
+            // #140 正向探活留痕：失败→成功翻转时立即记一条；持续成功每 5min 一条心跳，避免 5s 轮询刷屏。
+            // 用于真机回归直接确认 :guard 进程已 ping 通 Lin/Shizuku binder，而非只靠失败计数反推。
+            val now = System.currentTimeMillis()
+            if (!wasLastRunning || now - lastSuccessLogAt >= SUCCESS_HEARTBEAT_MS) {
+                DiagnosticLog.append("[跨进程] :guard 探活成功，binder 已就绪")
+                Log.i(TAG, "guard 探活成功: binder online")
+                lastSuccessLogAt = now
+            }
         }
+        wasLastRunning = running
         // 2. 主进程被系统回收 → 拉起 MainActivity
         if (!isMainProcessAlive()) {
             Log.i(TAG, "主进程不在，拉起 MainActivity")
@@ -91,8 +110,8 @@ class GuardService : Service() {
     }
 
     /** 重启服务端：Root 优先（start.sh 按进程名精确清理，绝不误杀 :guard），
-     *  仅 Root 不可用时才走 TCP/无线调试通道（liblin.so native starter 的 killing old
-     *  process 存在连坐杀同 uid 进程的风险——1.1.2 起 Root 优先策略防自杀）。 */
+     *  仅 Root 不可用时才走 TCP/无线调试通道（杀旧进程存在连坐同 uid 进程的风险——
+     *  1.1.2 起 Root 优先策略防自杀）。 */
     private suspend fun tryRestartServer(): Boolean {
         // Root 路径（含 A3 降权逻辑，由 startService 内部处理）
         if (ShizukuManager.isRooted()) {
@@ -172,6 +191,7 @@ class GuardService : Service() {
         private const val TAG = "GuardService"
         private const val NOTIFICATION_ID = 0x91
         private const val RESTART_COOLDOWN_MS = 30_000L
+        private const val SUCCESS_HEARTBEAT_MS = 300_000L
         @Volatile private var lastRestartAt = 0L
 
         fun start(context: Context) {

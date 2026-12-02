@@ -84,6 +84,25 @@ object ModuleLogs {
         } catch (_: Throwable) {}
     }
 
+    private const val ACTION_LOG_FILE = "actions.log"
+    private const val ACTION_MAX_LINES = 300
+
+    /**
+     * 追加一条模块入口动作记录到滚动 `actions.log`（封顶 [ACTION_MAX_LINES] 行）。
+     * 记录入口名、执行身份、命令、完整输出与成败判定，供事后回溯「什么时候点了哪个入口、
+     * 是否成功进入」。写入失败静默降级，不阻断主流程。
+     */
+    fun appendAction(ctx: Context, block: String) {
+        val f = File(logDir(ctx), ACTION_LOG_FILE)
+        try {
+            val old = if (f.exists()) f.readText() else ""
+            val merged = (old + "\n" + block).trimStart('\n')
+            val lines = merged.lines()
+            val capped = if (lines.size > ACTION_MAX_LINES) lines.takeLast(ACTION_MAX_LINES) else lines
+            f.writeText(capped.joinToString("\n") + "\n")
+        } catch (_: Throwable) {}
+    }
+
     /**
      * 保存到用户可见的公共目录（/storage/emulated/0/Lin-Shizuku/logs/）。
      * 有「所有文件访问」权限时直接写公共目录；无权限时降级写 app 私有目录。

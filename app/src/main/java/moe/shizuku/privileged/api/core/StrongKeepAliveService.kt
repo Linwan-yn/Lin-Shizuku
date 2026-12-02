@@ -43,6 +43,9 @@ class StrongKeepAliveService : Service() {
 
         const val ACTION_ALARM = "moe.shizuku.privileged.api.action.STRONG_KEEP_ALIVE_ALARM"
 
+        /** 闹钟广播移交服务执行恢复：广播本身不持有 goAsync/长等待（对齐 #117 载体模式）。 */
+        const val ACTION_RECOVER = "moe.shizuku.privileged.api.action.STRONG_KEEP_ALIVE_RECOVER"
+
         fun start(ctx: Context) {
             try {
                 val intent = Intent(ctx, StrongKeepAliveService::class.java)
@@ -94,6 +97,90 @@ class StrongKeepAliveService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
         }
+
+        /**
+         * 三通道恢复：Root → TCP 127.0.0.1 → 上次成功无线端口。
+         * 闹钟心跳与亮屏/解锁/充电即时探活共用同一套兜底，避免即时探活只走 Root、
+         * 非 Root 设备亮屏后服务掉了起不来。
+         */
+        suspend fun recoverServer(context: Context, scope: CoroutineScope) {
+            // 1. Root 启动（start.sh 按进程名精确清理，不误伤 :guard）
+            if (ShizukuManager.isRooted()) {
+                DiagnosticLog.append("[强力保活] 恢复通道：Root 启动")
+                val result = ShizukuManager.startService(context)
+                Log.d(TAG, "Root 恢复: ${result.take(100)}")
+                if (ShizukuManager.isRunningCompat()) {
+                    DiagnosticLog.append("[强力保活] Root 恢复成功")
+                    return
+                }
+                DiagnosticLog.append("[强力保活] Root 恢复未就绪：${result.take(80)}")
+            } else {
+                DiagnosticLog.append("[强力保活] 设备无 Root，Root 通道跳过")
+            }
+            // 2. TCP 模式固定端口（127.0.0.1，无需 WiFi）——Root 失败后兜底
+            if (Prefs.tcpMode) {
+                DiagnosticLog.append("[强力保活] 恢复通道：TCP 无线调试（127.0.0.1:${Prefs.tcpPort}）")
+                try {
+                    val helper = AdbWirelessHelper()
+                    val deferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                    helper.startShizukuViaAdb(
+                        ctx = context,
+                        host = "127.0.0.1",
+                        port = Prefs.tcpPort,
+                        coroutineScope = scope,
+                        onOutput = { Log.d(TAG, "TCP 恢复: ${it.trim()}") },
+                        onError = { Log.w(TAG, "TCP 恢复失败", it) },
+                        onSuccess = { deferred.complete(true) },
+                        tcpMode = false,
+                        useSu = Prefs.wirelessSu
+                    )
+                    kotlinx.coroutines.withTimeoutOrNull(15_000L) { deferred.await() }
+                    if (ShizukuManager.isRunningCompat()) {
+                        DiagnosticLog.append("[强力保活] TCP 恢复成功")
+                        return
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "TCP 恢复异常", e)
+                    DiagnosticLog.append("[强力保活] TCP 恢复异常: ${e.message?.take(80)}")
+                }
+            }
+            // 3. 上次成功的无线调试端口：配对密钥与端口仍在，可直接复用。
+            val lastPort = runCatching {
+                context.getSharedPreferences("boot_auto", Context.MODE_PRIVATE)
+                    .getInt("last_adb_port", 0)
+            }.getOrDefault(0)
+            if (lastPort in 1..65535) {
+                DiagnosticLog.append("[强力保活] 恢复通道：无线调试（上次端口 $lastPort）")
+                try {
+                    val helper = AdbWirelessHelper()
+                    val deferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                    helper.startShizukuViaAdb(
+                        ctx = context,
+                        host = "127.0.0.1",
+                        port = lastPort,
+                        coroutineScope = scope,
+                        onOutput = { Log.d(TAG, "无线恢复: ${it.trim()}") },
+                        onError = { Log.w(TAG, "无线恢复失败", it) },
+                        onSuccess = { deferred.complete(true) },
+                        tcpMode = Prefs.tcpMode,
+                        tcpPort = Prefs.tcpPort,
+                        useSu = Prefs.wirelessSu
+                    )
+                    kotlinx.coroutines.withTimeoutOrNull(20_000L) { deferred.await() }
+                    delay(2_000L)
+                    if (ShizukuManager.isRunningCompat()) {
+                        DiagnosticLog.append("[强力保活] 无线调试恢复成功")
+                        return
+                    }
+                    DiagnosticLog.append("[强力保活] 无线调试恢复未就绪（端口已失效，需重新配对启动）")
+                } catch (e: Throwable) {
+                    Log.w(TAG, "无线恢复异常", e)
+                    DiagnosticLog.append("[强力保活] 无线恢复异常: ${e.message?.take(80)}")
+                }
+            } else {
+                DiagnosticLog.append("[强力保活] 无线调试无历史端口记录，无兜底通道")
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -109,6 +196,7 @@ class StrongKeepAliveService : Service() {
         runCatching {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
                 addAction(Intent.ACTION_POWER_CONNECTED)
             }
             if (Build.VERSION.SDK_INT >= 33) {
@@ -122,7 +210,7 @@ class StrongKeepAliveService : Service() {
         DiagnosticLog.append("[强力保活] 服务已启动：精确闹钟心跳 + 亮屏/充电即时探活")
     }
 
-    /** 1.1.2：亮屏/充电即时探活接收器。 */
+    /** 亮屏/解锁/充电即时探活接收器：与心跳共用三通道恢复，不再只走 Root。 */
     private val wakeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             Log.d(TAG, "唤醒广播：${intent.action}，立即探活")
@@ -131,10 +219,7 @@ class StrongKeepAliveService : Service() {
                     if (!Prefs.strongKeepAlive) return@launch
                     if (ShizukuManager.isRunningCompat()) return@launch
                     DiagnosticLog.append("[强力保活] ${intent.action} 触发探活：服务端不在，尝试恢复")
-                    if (ShizukuManager.isRooted()) {
-                        val result = ShizukuManager.startService(context)
-                        DiagnosticLog.append("[强力保活] 唤醒恢复结果：${result.take(80)}")
-                    }
+                    recoverServer(context, this)
                 } catch (e: Throwable) {
                     Log.w(TAG, "唤醒探活异常", e)
                 }
@@ -195,6 +280,21 @@ class StrongKeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 每次启动（含系统恢复、被划掉后重启）都确保闹钟心跳在排程
         scheduleAlarm(this)
+        // #117 同型：闹钟广播只拉起本服务，真正的三通道恢复在本服务协程内执行，
+        // 广播上下文不持有长等待，避免逼近后台广播 60s 阈值被判 ANR。
+        if (intent?.action == ACTION_RECOVER) {
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    if (!ShizukuManager.isRunningCompat()) {
+                        Log.w(TAG, "心跳：服务不在，尝试恢复")
+                        DiagnosticLog.append("[强力保活] 心跳触发：服务端不在，尝试恢复")
+                        recoverServer(this@StrongKeepAliveService, this)
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "心跳恢复异常", e)
+                }
+            }
+        }
         return START_STICKY
     }
 
@@ -263,105 +363,16 @@ class StrongKeepAliveReceiver : BroadcastReceiver() {
         } catch (_: Throwable) {}
         if (!Prefs.strongKeepAlive) return
 
-        val pendingResult = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                if (ShizukuManager.isRunningCompat()) {
-                    Log.d(TAG, "心跳：服务正常")
-                } else {
-                    Log.w(TAG, "心跳：服务不在，尝试恢复")
-                    DiagnosticLog.append("[强力保活] 心跳触发：服务端不在，尝试恢复")
-                    recover(context, this)
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "心跳检查异常", e)
-            } finally {
-                // 重新排程下一次心跳
-                StrongKeepAliveService.scheduleAlarm(context)
-                pendingResult.finish()
+        // #117 同型：广播不持有 goAsync/pendingResult，三通道恢复移交 StrongKeepAliveService
+        // 协程执行；广播立即返回，避免长等待逼近后台广播 60s 阈值被判 ANR。
+        runCatching {
+            val svc = Intent(context, StrongKeepAliveService::class.java)
+                .setAction(StrongKeepAliveService.ACTION_RECOVER)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svc)
+            } else {
+                context.startService(svc)
             }
-        }
-    }
-
-    private suspend fun recover(context: Context, scope: CoroutineScope) {
-        // 1. Root 启动（1.1.2：Root 优先——start.sh 按进程名精确清理，不误伤 :guard）
-        if (ShizukuManager.isRooted()) {
-            DiagnosticLog.append("[强力保活] 恢复通道：Root 启动")
-            val result = ShizukuManager.startService(context)
-            Log.d(TAG, "Root 恢复: ${result.take(100)}")
-            if (ShizukuManager.isRunningCompat()) {
-                DiagnosticLog.append("[强力保活] Root 恢复成功")
-                return
-            }
-            DiagnosticLog.append("[强力保活] Root 恢复未就绪：${result.take(80)}")
-        } else {
-            DiagnosticLog.append("[强力保活] 设备无 Root，Root 通道跳过")
-        }
-        // 2. TCP 模式固定端口（127.0.0.1，无需 WiFi）——Root 失败后兜底
-        if (Prefs.tcpMode) {
-            DiagnosticLog.append("[强力保活] 恢复通道：TCP 无线调试（127.0.0.1:${Prefs.tcpPort}）")
-            try {
-                val helper = AdbWirelessHelper()
-                val deferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
-                helper.startShizukuViaAdb(
-                    ctx = context,
-                    host = "127.0.0.1",
-                    port = Prefs.tcpPort,
-                    coroutineScope = scope,
-                    onOutput = { Log.d(TAG, "TCP 恢复: ${it.trim()}") },
-                    onError = { Log.w(TAG, "TCP 恢复失败", it) },
-                    onSuccess = { deferred.complete(true) },
-                    tcpMode = false,
-                    useSu = Prefs.wirelessSu
-                )
-                kotlinx.coroutines.withTimeoutOrNull(15_000L) { deferred.await() }
-                if (ShizukuManager.isRunningCompat()) {
-                    DiagnosticLog.append("[强力保活] TCP 恢复成功")
-                    return
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "TCP 恢复异常", e)
-                DiagnosticLog.append("[强力保活] TCP 恢复异常: ${e.message?.take(80)}")
-            }
-        }
-        // 3. 上次成功的无线调试端口（1.1.2 修复）：此前只有 Root / TCP 两条通道，
-        //    无 Root 且未开 TCP 的设备心跳恢复时直接落到「无兜底通道」——服务掉了
-        //    就再也起不来（实测 12:57 / 13:16 / 13:33 连续失败）。无线调试走的正是
-        //    配对页同一套 TLS 通道，配对密钥与端口都还在，可直接复用。
-        val lastPort = runCatching {
-            context.getSharedPreferences("boot_auto", Context.MODE_PRIVATE)
-                .getInt("last_adb_port", 0)
-        }.getOrDefault(0)
-        if (lastPort in 1..65535) {
-            DiagnosticLog.append("[强力保活] 恢复通道：无线调试（上次端口 $lastPort）")
-            try {
-                val helper = AdbWirelessHelper()
-                val deferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
-                helper.startShizukuViaAdb(
-                    ctx = context,
-                    host = "127.0.0.1",
-                    port = lastPort,
-                    coroutineScope = scope,
-                    onOutput = { Log.d(TAG, "无线恢复: ${it.trim()}") },
-                    onError = { Log.w(TAG, "无线恢复失败", it) },
-                    onSuccess = { deferred.complete(true) },
-                    tcpMode = Prefs.tcpMode,
-                    tcpPort = Prefs.tcpPort,
-                    useSu = Prefs.wirelessSu
-                )
-                kotlinx.coroutines.withTimeoutOrNull(20_000L) { deferred.await() }
-                delay(2_000L)
-                if (ShizukuManager.isRunningCompat()) {
-                    DiagnosticLog.append("[强力保活] 无线调试恢复成功")
-                    return
-                }
-                DiagnosticLog.append("[强力保活] 无线调试恢复未就绪（端口已失效，需重新配对启动）")
-            } catch (e: Throwable) {
-                Log.w(TAG, "无线恢复异常", e)
-                DiagnosticLog.append("[强力保活] 无线恢复异常: ${e.message?.take(80)}")
-            }
-        } else {
-            DiagnosticLog.append("[强力保活] 无线调试无历史端口记录，无兜底通道")
         }
     }
 }
