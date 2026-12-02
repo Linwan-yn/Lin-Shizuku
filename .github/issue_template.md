@@ -32,7 +32,7 @@ assignees: ''
 
 - **手机型号**: 例如 Xiaomi 13 Pro
 - **Android 版本**: 例如 Android 14
-- **应用版本**: 例如 v1.0.8
+- **应用版本**: 例如 v1.1.6
 - **Shizuku/Sui 版本**: 例如 Shizuku 13.5.4
 - **启动方式**: 
   - [ ] 无线调试
@@ -62,7 +62,7 @@ adb logcat moe.shizuku.privileged.api > logcat.txt
 
 在提交之前，请确认：
 
-- [ ] 我已经更新到最新版本 (v1.0.8)
+- [ ] 我已经更新到最新版本 (v1.1.6)
 - [ ] 我已检查是否有相关的现有 Issue
 - [ ] 我已尝试重启应用
 - [ ] 我已尝试重启手机
