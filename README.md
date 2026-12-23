@@ -4,7 +4,7 @@
 >
 > - 最新版本：[LinCore 1.1.9.2](https://github.com/Linwan-yn/LinCore/releases/tag/v1.1.9.2)（2026-12-23）
 > - 本仓库保留 1.1.9.1 及更早版本的历史存档与源码，不再更新
-> - **包名分叉提醒**：`v1.1.7 / v1.1.8 / v1.1.9.1` 是 `moe.shizuku.privileged.api`（本仓库），可互相覆盖升级；`v1.1.9`（试验版，不建议安装）与 `v1.1.9.2` 是 `lin.core`（LinCore 仓库），属于另一个应用，需单独安装；从 1.1.7 / 1.1.8 升级请直接装 `v1.1.9.1`
+> - **包名分叉提醒**：`v1.1.7 / v1.1.8 / v1.1.9.1` 是 `moe.shizuku.privileged.api`（本仓库），可互相覆盖升级；`v1.1.9.2` 是 `lin.core`（LinCore 仓库），属于另一个应用，需单独安装；从 1.1.7 / 1.1.8 升级请直接装 `v1.1.9.1`
 
 基于 Shizuku 13.5.4 与 Sui 深度定制的授权管理工具，在原版基础上新增大量实用功能，让手机更好用。
 
@@ -27,7 +27,6 @@
 | :--- | :---: | :--- | :---: |
 | v1.1.9.2 | 2026-12-23 | 更新包下载改由前台服务承载 + 常驻进度通知；Shizuku UserService 构造链修正；模块卡片 banner；WebUI 改 https 虚拟域。详见 [LinCore 仓库](https://github.com/Linwan-yn/LinCore) | [下载](https://github.com/Linwan-yn/LinCore/releases/tag/v1.1.9.2) |
 | v1.1.9.1 | 2026-12-19 | 回退 `applicationId` 至 `moe.shizuku.privileged.api`，保证 1.1.7 / 1.1.8 可直接覆盖升级；UI 重绘收口、ADB / Shell 脚本链路修复 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.9.1) |
-| v1.1.9 · 试验 | 2026-12-19 | 更名 LinCore、`applicationId` 迁至 `lin.core`、迁移只做导出未做导入。方向未确认的试验版本，不建议安装，旧版请升 1.1.9.1 | [LinCore 仓库](https://github.com/Linwan-yn/LinCore/releases/tag/v1.1.9) |
 | v1.1.8 | 2026-12-17 | 图标去重与现代色板规范；玻璃卡片精致化与布局宽度收口；动效收口；电量曲线平滑重绘并放开采样点数上限 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.8) |
 | v1.1.7 | 2026-12-07 | 配对端点 host 兜底与复位：握手 IP 内存为空时回读 mDNS 快照；重新配对清理旧局域网 IP 残留 | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.7) |
 | v1.1.6 | 2026-12-01 | 配对链路重构收口（结果分类、共享 mDNS 发现、阶段状态同步）；保活自愈与 `:guard` 跨进程 Binder 同步；双开/分身按 uid 独立授权与残留清扫；终端快捷命令收藏、搜索与独立日志面板；电池双子 Tab 与电量曲线持久化；启动链路内嵌 native 优先并补诊断留痕；裁剪冗余 ABI。完整明细见 [CHANGELOG.md](CHANGELOG.md) | [下载](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.6) |
@@ -51,7 +50,7 @@
 每个版本的 APK 文件在对应的 Release 页面内，点击版本链接即可进入下载。
 
 ### 安装说明
-1. **注意包名分叉**：本仓库的 `v1.1.7 / v1.1.8 / v1.1.9.1` 同为 `moe.shizuku.privileged.api` 且签名一致，可直接覆盖升级；`v1.1.9 / v1.1.9.2` 起改用 `lin.core`，属于另一个应用，需单独安装
+1. **注意包名分叉**：本仓库的 `v1.1.7 / v1.1.8 / v1.1.9.1` 同为 `moe.shizuku.privileged.api` 且签名一致，可直接覆盖升级；`v1.1.9.2` 改用 `lin.core`，属于另一个应用，需单独安装
 2. 打开应用，按引导开启**无线调试**并配对：开发者选项 → 无线调试 → 使用配对码配对设备，在通知栏或应用内输入 6 位配对码
 3. 配对成功自动启动服务，首页显示「正在运行中」
 
